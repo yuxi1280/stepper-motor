@@ -304,7 +304,7 @@ static uint8_t motor_home_finish(void)
 /* 单次归零: 逼近限位 -> 停稳/状态校验 -> 清零,
  * 返回 1=成功 0=失败(原因见 motor_home_last_error/faults)
  */
-static uint8_t motor_limit_home_once(void)
+static uint8_t motor_limit_home_once(uint16_t rpm, uint32_t timeout_ms)
 {
     uint32_t tick       = 0U;
     uint32_t chk_ms     = 0U;
@@ -348,7 +348,7 @@ static uint8_t motor_limit_home_once(void)
     }
 
     /* 速度模式向负方向匀速逼近限位 */
-    motor_speed(1, MOTOR_LIMIT_SPEED, MOTOR_LIMIT_ACC);
+    motor_speed(1, rpm, MOTOR_LIMIT_ACC);
 
     while (motor_limit_active() == 0U) {
         app_service();                     /* 回零最长 30 秒, 期间照样应答上位机 */
@@ -360,7 +360,7 @@ static uint8_t motor_limit_home_once(void)
         DDL_DelayMS(1);
         tick++;
 
-        if (tick >= MOTOR_LIMIT_TIMEOUT_MS) {
+        if (tick >= timeout_ms) {
             motor_stop();
             s_home_err = MOTOR_HOME_ERR_TIMEOUT;
             return 0U;
@@ -417,7 +417,7 @@ static uint8_t motor_limit_home_once(void)
                             resend_cnt++;
                             no_move_t = 0U;
                             motor_driver_unlock();
-                            motor_speed(1, MOTOR_LIMIT_SPEED, MOTOR_LIMIT_ACC);
+                            motor_speed(1, rpm, MOTOR_LIMIT_ACC);
                             if (motor_try_read_pos(&start_pos, 2U, MOTOR_HOME_RX_TIMEOUT_MS) == 0U) {
                                 pos_valid = 0U;    /* 读不到: 暂停没走检测, 靠状态检查 */
                             } else {
@@ -458,12 +458,12 @@ static void motor_home_backoff(void)
 }
 
 /* 归零 + 状态校验: 失败原因/状态位保存下来供 can.c 上报 0x89 */
-uint8_t motor_limit_home(void)
+static uint8_t motor_limit_home_run(uint16_t rpm, uint32_t timeout_ms)
 {
     uint8_t try;
 
     for (try = 0U; try <= MOTOR_HOME_PWR_RETRY; try++) {
-        if (motor_limit_home_once() != 0U) {
+        if (motor_limit_home_once(rpm, timeout_ms) != 0U) {
             return 1U;
         }
         /* 驱动堵转/过流/过热: 先退让再重试一次(解开"车架卡在开关之后"的死锁) */
@@ -473,13 +473,24 @@ uint8_t motor_limit_home(void)
             }
             continue;
         }
-        /* 急停/超时/停不稳/位置错重试无意义; 只有可恢复类故障重试一次 */
-        if (s_home_err != MOTOR_HOME_ERR_DRIVER) {
-            return 0U;
+        /* 超时(电机没走/限位没找到)或驱动可恢复故障: 重新使能后再试一次 */
+        if ((s_home_err != MOTOR_HOME_ERR_DRIVER) && (s_home_err != MOTOR_HOME_ERR_TIMEOUT)) {
+            return 0U;                     /* 停不稳/坐标校验失败/被中止: 不重试 */
         }
         motor_driver_unlock();
     }
     return 0U;
+}
+
+uint8_t motor_limit_home(void)
+{
+    return motor_limit_home_run(MOTOR_LIMIT_SPEED, MOTOR_LIMIT_TIMEOUT_MS);
+}
+
+/* 开机 / 零点不可靠或完全丢失时的 10RPM 慢速回零 */
+uint8_t motor_limit_home_slow(void)
+{
+    return motor_limit_home_run(MOTOR_SLOW_HOME_RPM, MOTOR_SLOW_HOME_TIMEOUT_MS);
 }
 
 

@@ -1052,7 +1052,7 @@ static lc_result_t lc_scan_all(uint8_t do_home)
     uint8_t pass;
 
     if (do_home != 0U) {
-        if (motor_limit_home() == 0U) {
+        if (motor_limit_home_slow() == 0U) {   /* 重新标定零点: 10RPM 慢速 */
             return LC_RESULT_HOME_FAIL;
         }
         /* 回零后重新记一次原点读数, 作为"是否从原点出发"的判据 */

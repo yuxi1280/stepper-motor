@@ -81,9 +81,14 @@ int32_t motor_deg_to_pulse(int32_t deg_x100);  /* deg_x100: 角度*100, 返回�
  */
 #define MOTOR_LIMIT_PORT        (GPIO_PORT_B)   /* 限位输入端口 */
 #define MOTOR_LIMIT_PIN         (GPIO_PIN_04)   /* 限位输入引脚, 低电平=触发 */
-#define MOTOR_LIMIT_SPEED       (60U)          /* 逼近速度 RPM(慢速防撞, 实测 40 不转) */
+#define MOTOR_LIMIT_SPEED       (60U)          /* 常规回零速度 RPM(零点有效时) */
 #define MOTOR_LIMIT_ACC         (100U)          /* 加速度档 */
-#define MOTOR_LIMIT_TIMEOUT_MS  (45000U)        /* 超时 45s(60RPM 走完 1400mm 约 29s) */
+#define MOTOR_LIMIT_TIMEOUT_MS  (45000U)        /* 常规回零超时(60RPM 走完 1400mm 约 29s) */
+/* 开机 / 零点不可靠 / 零点完全丢失时的慢速回零: 10RPM.
+ * 1400mm @10RPM(8mm/s) 约 175s, 超时给 210s.
+ */
+#define MOTOR_SLOW_HOME_RPM       (10U)
+#define MOTOR_SLOW_HOME_TIMEOUT_MS (210000U)
 /* 回零运动中的串口查询超时: 必须远小于"限位触发到停车的允许行程".
  * 50ms @60RPM = 3mm 盲走, 会把限位摇臂压到底触发堵转; 5ms = 0.3mm.
  */
@@ -95,7 +100,8 @@ int32_t motor_deg_to_pulse(int32_t deg_x100);  /* deg_x100: 角度*100, 返回�
 #define MOTOR_NO_MOVE_MS        (2000U)        /* 2 秒位置不动就重发 */
 #define MOTOR_RESEND_MAX        (2U)           /* 最多重发 F6 的次数 */
 
-uint8_t motor_limit_home(void);          /* 返回1=回零成功 0=超时失败 */
+uint8_t motor_limit_home(void);          /* 常规回零(60RPM) 返回1=成功 0=失败 */
+uint8_t motor_limit_home_slow(void);     /* 慢速回零(10RPM): 开机/零点不可靠/丢失时用 */
 uint8_t motor_limit_is_active(void);     /* 1=限位开关当前触发(低电平) */
 void motor_limit_task(void);             /* 主循环每轮调用: 限位沿检测 */
 #define MOTOR_HOME_PWR_RETRY    (1U)     /* 掉电后重上电/重归零的最多重试次数 */

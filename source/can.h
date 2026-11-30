@@ -36,6 +36,11 @@
  */
 #define CAN_CALIB_PERIOD_MS     (20UL * 60UL * 1000UL)
 
+/* 零点无效(驱动保护/回零失败)后, 固件自动做一次 10RPM 慢速回零的重试间隔。
+ * 不需要上位机参与; 开始前会发 0x88 SELF_START, 成功后发 SELF_DONE。
+ */
+#define CAN_AUTO_HOME_MS        (30UL * 1000UL)
+
 /* 单工位运动超时(全行程 1.5m @600rpm 约 3s, 留足余量) */
 #define CAN_MOVE_TIMEOUT_MS     (15000U)
 

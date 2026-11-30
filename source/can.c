@@ -78,6 +78,7 @@ static uint8_t s_zeroValid;
 /* 主动校准状态 */
 static uint8_t  s_calibRun;               /* 1=主动校准进行中 */
 static uint32_t s_calibT0;                /* 校准周期计时起点(SysTick tick) */
+static uint32_t s_lastAutoHome;           /* 上次零点无效自动回零的时间 */
 
 /* ================= 任务队列 ================= */
 typedef struct {
@@ -1114,10 +1115,11 @@ static void can_handle_goto_zero(uint8_t seq)
 
     can_tx_msg(CANP_R_GOZERO, seq, r, 3U);      /* 已接受 */
 
-    /* 慢速回零(与开机自检相同): 撞限位 -> 0x0A 坐标清零 -> 重记 0 点 */
+    /* 回零: 零点不可靠/参考位丢失 -> 10RPM; 正常 -> 60RPM */
     app_abort_clear();                          /* 清掉上一次急停残留的中止标志 */
     s_state = CANP_ST_HOMING;
-    ok = motor_limit_home();
+    ok = ((s_zeroValid == 0U) || (lc_ref_valid() == 0U))
+         ? motor_limit_home_slow() : motor_limit_home();
     s_state = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
 
     if (ok == 0U) {
@@ -1292,9 +1294,10 @@ static void can_calib_run(uint8_t seq, uint8_t from_cmd)
         can_tx_msg(CANP_R_CALIB, seq, d, 2U);
     }
 
-    /* 2) 慢速回零(零点也一起重新校准) */
+    /* 2) 先回零: 零点不可靠或参考位丢失时用 10RPM, 平时维持 60RPM */
     s_state = CANP_ST_HOMING;
-    if (motor_limit_home() == 0U) {
+    if ((((s_zeroValid == 0U) || (lc_ref_valid() == 0U))
+         ? motor_limit_home_slow() : motor_limit_home()) == 0U) {
         uint8_t aborted = app_abort_active();
         (void)lc_ref_reload();             /* 恢复旧补偿 */
         s_state    = CANP_ST_IDLE;
@@ -1556,10 +1559,10 @@ static void can_boot_run(void)
     app_abort_clear();                     /* 清除上一次急停残留的中止标志 */
     can_report_event(CANP_EV_SELF_START, 0U, 0U);
 
-    /* 1) 回零 */
+    /* 1) 开机回零: 坐标丢失, 用 10RPM 慢速 */
     s_state = CANP_ST_HOMING;
     motor_enable(1);
-    if (motor_limit_home() == 0U) {
+    if (motor_limit_home_slow() == 0U) {
         can_report_event(CANP_EV_SELF_ABORT, CANP_F_HOME_TIMEOUT, CANP_PH_HOME);
         can_report_home_fail(1U);
         return;
@@ -1965,6 +1968,58 @@ static void can_check_heartbeat(void)
 #endif
 }
 
+/* ================= 零点无效自动恢复 =================
+ * 驱动保护/回零失败导致 s_zeroValid=0 时, 固件自己用 10RPM 慢速回零,
+ * 不依赖上位机。开始前先发一条 SELF_START 事件, 成功后发 SELF_DONE。
+ * 失败的 L3 故障仍需 0x05, 这里只自动恢复 L2/无故障状态。
+ */
+static void can_auto_home_task(void)
+{
+    uint32_t now = SysTick_GetTick();
+    uint8_t  baseOk;
+
+    if (s_zeroValid != 0U) {
+        return;
+    }
+    if ((s_bootDone == 0U) || (s_calibRun != 0U)) {
+        return;
+    }
+    if ((s_exec != EXEC_IDLE) || (s_qCnt != 0U) || (s_state != CANP_ST_IDLE)) {
+        return;
+    }
+    if (s_faultLv >= CANP_LV_FATAL) {
+        return;
+    }
+    if ((now - s_lastAutoHome) < CAN_AUTO_HOME_MS) {
+        return;
+    }
+
+    s_lastAutoHome = now;
+    can_report_event(CANP_EV_SELF_START, 0U, 0U);   /* 做之前先通知上位机 */
+    app_abort_clear();
+    s_state = CANP_ST_HOMING;
+
+    if (motor_limit_home_slow() != 0U) {
+        DDL_DelayMS(200U);
+        motor_flush_rx();
+        baseOk = lc_set_base();
+        if (baseOk == 0U) {
+            DDL_DelayMS(200U);
+            motor_flush_rx();
+            baseOk = lc_set_base();
+        }
+        s_zeroRef   = (baseOk != 0U) ? lc_get_base() : 0;    /* 刚清零, 读不到按 0 兜底 */
+        s_lastPulse = s_zeroRef;
+        s_lastSlot  = 0U;
+        s_zeroValid = 1U;
+        s_state     = CANP_ST_IDLE;
+        can_report_event(CANP_EV_SELF_DONE, 0U, CANP_PH_READ_DATA);
+    } else {
+        can_report_home_fail(0U);
+        s_state = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
+    }
+}
+
 /* ================= 主循环 ================= */
 void can_task(void)
 {
@@ -1990,6 +2045,8 @@ void can_task(void)
         ((SysTick_GetTick() - s_calibT0) >= CAN_CALIB_PERIOD_MS)) {
         can_calib_run(0U, 0U);             /* 定时触发: 不回 0x8D, 只发 0x88/0x8A/0x8C */
     }
+
+    can_auto_home_task();                  /* 零点无效时固件自己慢速恢复 */
 
     if (s_busOff != 0U) {
         /* 总线关闭: 丢空发送缓冲并重新初始化 CAN 控制器(总线上发不出东西, 不报故障) */
