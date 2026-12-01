@@ -853,7 +853,7 @@ static uint8_t lc_check_ref(const lc_ref_t *ref, lc_check_t *out)
         n++;
     }
     out->valid_cnt = n;
-    if (n < LC_MIN_VALID) {
+    if (n < LC_REF_MIN_VALID) {            /* 至少 9 个参考点匹配才继续 */
         return out->decision;
     }
 
@@ -878,7 +878,7 @@ static uint8_t lc_check_ref(const lc_ref_t *ref, lc_check_t *out)
     if (outliers > 0U) {
         n -= outliers;
         out->valid_cnt = n;
-        if (n < LC_MIN_VALID) {
+        if (n < LC_REF_MIN_VALID) {        /* 剔除 1 个离群点后仍可拟合/更新 */
             return out->decision;
         }
         if (lc_fit(ref, e, ok, n, &a, &b_ppm, &max_r) == 0U) {

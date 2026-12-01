@@ -73,7 +73,11 @@
 #define LC_REF_MAGIC            (0x4C435231UL)   /* "LCR1" */
 #define LC_REF_VERSION          (2U)             /* v2: 增加补偿量/检查结论持久化 */
 #define LC_REF_MATCH_PULSE      (3000)           /* 45mm: 跨次匹配容差 */
-#define LC_MIN_VALID            (10U)            /* 有效点少于 10 个不补偿(必须 10 点全部确认) */
+#define LC_MIN_VALID            (10U)            /* 扫描确认/首次建参考: 必须 10 点全部确认 */
+/* 参考位比对: 允许剔除 1 个离群点后用剩余 9 点拟合并更新补偿.
+ * (10 点全中才更新太严, 实测经常 8~9 点 -> 永远不更新补偿)
+ */
+#define LC_REF_MIN_VALID        (9U)
 #define LC_A_WARN_PULSE         (33)             /* 0.5mm */
 #define LC_A_ALARM_PULSE        (133)            /* 2mm */
 #define LC_B_WARN_PPM           (500)            /* 0.05% */
