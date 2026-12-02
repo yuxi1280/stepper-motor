@@ -236,12 +236,6 @@ static void can_driver_ready(void)
 uint8_t can_serial_recover(void)
 {
     uint8_t i;
-
-    /* 最多试 4 轮: 每轮重置串口 + 解锁驱动, 然后**实际读一次位置来验证**。
-     * 标定这种连续长时间动作之后, 应答通道可能卡住,
-     * 不验证的话会出现"自检说恢复好了, 实际读位置还是全失败"。
-     * 返回 1=通道已恢复, 0=4 轮都读不到(驱动侧彻底失效, 需断电重启)。
-     */
     for (i = 0U; i < 4U; i++) {
         uart_driver_init();                /* 重置 USART1(DeInit + 重新初始化) */
         DDL_DelayMS(50U);
@@ -334,9 +328,6 @@ void can_idle(void)
     can_rx_process();                      /* 上位机的 PING/状态/调试 都能回 */
     motor_rx_task();                       /* 收驱动的 9F 到位帧 / ACK */
     servo_rx_task();                       /* 收舵机应答 */
-    /* 注意: 这里不调 check_task() —— 回零/扫描的长阻塞循环会高频调 can_idle,
-     * ADC 采样(尤其 ADC 超时时)会把 30s 超时拖成几分钟。电流检测只在
-     * "推"的延时(can_servo_delay)和主循环空闲里做。 */
     s_busy = 0U;
 }
 
@@ -395,10 +386,6 @@ static uint8_t can_move_wait(int32_t pulse, uint16_t rpm, uint8_t acc)
     return 0U;
 }
 
-/* 标定/校准结束回 0: 此时零点已知, 先用位置模式回坐标 0, 不再全行程速度模式撞限位。
- * 到位后确认限位开关仍闭合; 不闭合(零点有偏移)再从当前位置短距离慢速找限位。
- * 正常情况不再以速度模式全行程顶限位, 从根上减少"校准最后回零顶死"的次数。
- */
 static uint8_t can_return_to_zero_safe(void)
 {
     if (can_move_wait(s_zeroRef, POS_RPM, POS_ACC) != 0U) {
@@ -1643,7 +1630,7 @@ static void can_boot_run(void)
             can_report_home_fail(1U);
             return;
         }
-        /* ★ 标定结束后把串口和驱动软复位一次:
+        /* 标定结束后把串口和驱动软复位一次:
          * 标定期间高频查询位置, 之后读位置会全部失败(只有断电重启才恢复),
          * 这里主动恢复, 不用断电。 */
         can_serial_recover();
@@ -1815,7 +1802,7 @@ static void can_exec_task(void)
                     s_exec     = EXEC_SETTLE;    /* 再稳定一下才动舵机 */
                 }
             } else if ((s_moveRetry < 2U) &&
-                       ((now - s_moveT0) <= s_moveTmo) &&   /* ★ 硬超时必须优先 */
+                       ((now - s_moveT0) <= s_moveTmo) &&   /*  硬超时必须优先 */
                        ((now - s_moveLastAct) > (s_moveMinMs + 800U))) {
                 int32_t cur = can_read_pos();
 

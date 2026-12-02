@@ -44,5 +44,8 @@
             "dan-c-underwood.arm",
             "marus25.cortex-debug"
         ]
-    }
+	},
+	"trae": {
+		"workspaceId": "d6288ff70793a0cb477fe975acb80f35"
+	}
 }
