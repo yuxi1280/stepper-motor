@@ -394,7 +394,9 @@ static uint8_t can_return_to_zero_safe(void)
         }
         /* 位置到位但限位没闭合: 零点有偏移, 从当前位置慢速找限位(距离很短) */
     }
-    return motor_limit_home();
+    /* 位置回 0 失败或限位未闭合: 用 10RPM 慢速撞限位兜底
+     * (motor_limit_home_slow 内部会先清驱动保护并校验状态) */
+    return motor_limit_home_slow();
 }
 
 /* 开始回 0 点位运动(不是回零, 只是走到坐标 0)
@@ -429,7 +431,7 @@ static void can_start_park(uint8_t after_task)
             uint8_t bOk;
 
             s_state = CANP_ST_HOMING;
-            if (motor_limit_home() != 0U) {
+            if (motor_limit_home_slow() != 0U) {
                 DDL_DelayMS(150U);
                 motor_flush_rx();
                 bOk = lc_set_base();
@@ -1856,7 +1858,7 @@ static void can_exec_task(void)
                         uint8_t bOk;
 
                         s_state = CANP_ST_HOMING;
-                        if (motor_limit_home() != 0U) {
+                        if (motor_limit_home_slow() != 0U) {
                             DDL_DelayMS(150U);
                             motor_flush_rx();
                             bOk = lc_set_base();

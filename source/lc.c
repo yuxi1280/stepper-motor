@@ -1080,11 +1080,11 @@ static lc_result_t lc_scan_all(uint8_t do_home)
     for (pass = 0U; pass < LC_PASS_MAX; pass++) {
         if (pass > 0U) {
             if (lc_return_zero() == 0U) {
-                /* 快速回 0 失败(位置读不到 + 限位没触发): 改用慢速撞限位。
-                 * 它自带"解除保护 + 使能 + 重试", 1400mm @64mm/s 约 22 秒,
+                /* 快速回 0 失败(位置读不到 + 限位没触发): 改用 10RPM 慢速撞限位。
+                 * 它自带"解除保护 + 使能 + 重试", 1400mm @8mm/s 约 175 秒,
                  * 比直接放弃可靠得多, 否则这台设备上标定永远过不去。
                  */
-                if (motor_limit_home() == 0U) {
+                if (motor_limit_home_slow() == 0U) {
                     res = LC_RESULT_TIMEOUT;
                     break;
                 }
