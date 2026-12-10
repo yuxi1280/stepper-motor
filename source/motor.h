@@ -17,7 +17,7 @@
  共100个工位
  */
 #define POS_COUNT            (100U)   /* 钢网工位数 */
-#define POS_FIRST_MM         (139U)   /* 第一个工位距零点 mm */
+#define POS_FIRST_MM         (5U)   /* 第一个工位距零点 mm */
 #define POS_STEP_MM          (15U)   /* 工位间距 mm */
 
 

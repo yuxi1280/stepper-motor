@@ -1,0 +1,162 @@
+[33mcommit e28af999ada42ee9b5e12ba3e8049df47f36ca9f[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m, [m[1;31morigin/main[m[33m, [m[1;31morigin/HEAD[m[33m)[m
+Author: yu <2915987968@qq.com>
+Date:   Thu Dec 3 17:17:30 2026 +0800
+
+    删除码代码
+
+[33mcommit 8cd6bbb09f7e98df91e2782eb24e6dbee4510ac5[m
+Author: yu <2915987968@qq.com>
+Date:   Wed Dec 2 15:34:34 2026 +0800
+
+    修改兜底运用
+
+[33mcommit 21bed235458d7ab88070e0831633c8dd8eee6934[m
+Author: yu <2915987968@qq.com>
+Date:   Wed Dec 2 09:33:32 2026 +0800
+
+    增加说明
+
+[33mcommit cacdbd3ee5d501f24e6661efbaee181fefbdf8d4[m
+Author: yu <2915987968@qq.com>
+Date:   Tue Dec 1 13:58:15 2026 +0800
+
+    修改补偿机制
+
+[33mcommit 760313251ade7d2f23a77c69b31025f1729daf89[m
+Author: yu <2915987968@qq.com>
+Date:   Mon Nov 30 17:05:58 2026 +0800
+
+    降低回零速度，增加回零重试
+
+[33mcommit 52ef383d80248c70b17f61c232d7a45494aa4a0a[m
+Author: yu <2915987968@qq.com>
+Date:   Fri Nov 27 09:01:58 2026 +0800
+
+    初步解决撞限位
+
+[33mcommit 07ef2bbca3f73606bb122d5294c80fe30cb34a68[m
+Author: yu <2915987968@qq.com>
+Date:   Mon Nov 23 08:42:39 2026 +0800
+
+    周期自检终稿修改1
+
+[33mcommit 925c05147f2c40eef988e4c7b0d83ad403b4c0be[m
+Author: yu <2915987968@qq.com>
+Date:   Fri Nov 20 16:03:57 2026 +0800
+
+    周期自检终稿
+
+[33mcommit 54387aebcb002c0bde378cf3239e102a1aa0941f[m
+Author: yu <2915987968@qq.com>
+Date:   Fri Nov 20 14:00:10 2026 +0800
+
+    周期检测基本完成
+
+[33mcommit e680a774a72f1bea2fda711d96ffc2cf4f33588c[m
+Author: yu <2915987968@qq.com>
+Date:   Thu Nov 19 09:17:20 2026 +0800
+
+    大体完成
+
+[33mcommit d0f86fa957428f5abccfd3828088ae79d94f437e[m
+Author: yu <2915987968@qq.com>
+Date:   Wed Nov 18 17:18:51 2026 +0800
+
+    周期自检基本完成
+
+[33mcommit 0f58964c6d75630d8814279f39cf436a1a45f269[m
+Author: yu <2915987968@qq.com>
+Date:   Wed Nov 18 10:35:05 2026 +0800
+
+    周期自检
+
+[33mcommit 2302ce36cc650b095f7f0460f40558e55db0d69a[m
+Author: yu <2915987968@qq.com>
+Date:   Tue Nov 10 15:37:12 2026 +0800
+
+    卡死现象初处理
+
+[33mcommit 65f76b454a1366ce320d01f1a8f6f4018e80b6e9[m
+Author: yu <2915987968@qq.com>
+Date:   Mon Nov 9 09:09:22 2026 +0800
+
+    增加保护
+
+[33mcommit 32f3b6f6fe02dd3e044f17127a292270778d5e38[m
+Author: yu <2915987968@qq.com>
+Date:   Thu Nov 5 16:25:53 2026 +0800
+
+    解决大部分问题
+
+[33mcommit 99a14263bbf6fa6f2a47e8238c4debabbddfb363[m
+Author: yu <2915987968@qq.com>
+Date:   Tue Nov 3 16:18:35 2026 +0800
+
+    基本没问题
+
+[33mcommit d1dfd0b6169d9aa1aa12eec676d986db1cc87ef6[m[33m ([m[1;32mbackup-20261031-104345[m[33m, [m[1;32mbackup-[m[33m)[m
+Author: yu <2915987968@qq.com>
+Date:   Fri Oct 30 13:32:52 2026 +0800
+
+    初始完整
+
+[33mcommit 0ddfc507ef69d7544601298bc77296a240ee1849[m
+Author: yu <2915987968@qq.com>
+Date:   Fri Oct 30 10:10:57 2026 +0800
+
+    完整
+
+[33mcommit 7329f488a18d71b62a7e6246956f7e7ab18608cc[m
+Author: yu <2915987968@qq.com>
+Date:   Fri Oct 23 14:15:16 2026 +0800
+
+    记录点位
+
+[33mcommit b9f1e57a467d6262c00cd2b45f3e414ee1a72b72[m
+Author: yu <2915987968@qq.com>
+Date:   Wed Oct 21 13:44:11 2026 +0800
+
+    添加检测刻度
+
+[33mcommit d45c473cf130a8835b8940a25055045a8d3f008a[m
+Author: yu <2915987968@qq.com>
+Date:   Wed Oct 14 09:42:17 2026 +0800
+
+    feat: 完善回传
+
+[33mcommit f754e1966a7d01ad696f6e04c305ef82ef998949[m
+Author: yu <2915987968@qq.com>
+Date:   Tue Oct 13 14:07:39 2026 +0800
+
+    feat: 新增xxx功能
+
+[33mcommit 960f5cae3facc3eb0e2e452d97c33d7ed79d892f[m
+Author: yu <2915987968@qq.com>
+Date:   Mon Oct 12 15:35:07 2026 +0800
+
+    feat: 基础功能完善
+
+[33mcommit 17f4b6970fcccdc69241cc7bcc426ee39aff58dc[m
+Author: yu <2915987968@qq.com>
+Date:   Tue Sep 22 18:07:15 2026 +0800
+
+    功能完善
+
+[33mcommit 8629cf43bccf61e3c4065ff608ad123c7c23e17b[m
+Merge: edb30ac ff8bda2
+Author: yu <2915987968@qq.com>
+Date:   Tue Sep 22 10:19:21 2026 +0800
+
+    Merge branch 'main' of https://github.com/yuxi1280/stepper-motor
+
+[33mcommit edb30acd118eb546769911c68a7087bd9510aa4b[m
+Author: yu <2915987968@qq.com>
+Date:   Tue Sep 22 10:17:24 2026 +0800
+
+    初始化项目代码
+
+[33mcommit ff8bda278457ceba255c554284d905f338f4a809[m
+Author: yu <2915987968@QQ.COM>
+Date:   Tue Sep 22 10:12:38 2026 +0800
+
+    Initial commit
