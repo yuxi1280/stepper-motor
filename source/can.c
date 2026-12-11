@@ -228,6 +228,16 @@ static void can_driver_ready(void)
     }
 }
 
+/* 运动前把舵机臂收回中位: 只发一次回中指令并等行程时间, 不回读。
+ * 单总线 RX/TX 并在一起, 自己发的指令会原样收回来, 读回的位置不可信,
+ * 所以这里走开环(和原来 servo_center 的做法一致), 保证运动前先发过回中。
+ */
+static void can_servo_retract(void)
+{
+    servo_move((uint16_t)SERVO_PWM_MID, (uint16_t)SERVO_CENTER_TIME_MS);
+    DDL_DelayMS(SERVO_CENTER_TIME_MS + SERVO_CMD_GAP_MS);
+}
+
 /* 串口 + 驱动的"软复位"。
  * 标定/扫描过程中会高频查询位置, 驱动或 MCU 的应答通道可能卡住:
  * 现象是之后所有读位置都超时, 任务全部 PARAM=1 失败, 只有断电重启才恢复。
@@ -407,6 +417,9 @@ static void can_start_park(uint8_t after_task)
 {
     int32_t d = INT32_MIN;
     uint8_t i;
+
+    /* 回 0 是整段长行程: 先发一次回中, 臂伸着走会撞钢网 */
+    can_servo_retract();
 
     s_targetPulse = s_zeroRef;             /* 0 点 = 回零时记下的读数, 不假设它是 0 */
     for (i = 0U; i <= CAN_READ_RETRY_MAX; i++) {
@@ -1106,6 +1119,7 @@ static void can_handle_goto_zero(uint8_t seq)
 
     /* 回零: 零点不可靠/参考位丢失 -> 10RPM; 正常 -> 60RPM */
     app_abort_clear();                          /* 清掉上一次急停残留的中止标志 */
+    can_servo_retract();                        /* 0x09 跑整段行程, 先发一次回中 */
     s_state = CANP_ST_HOMING;
     ok = ((s_zeroValid == 0U) || (lc_ref_valid() == 0U))
          ? motor_limit_home_slow() : motor_limit_home();
@@ -1177,6 +1191,7 @@ static void can_handle_fault_clear(uint8_t seq)
     s_progMs        = s_lastRxMs;
 
     can_tx_msg(CANP_R_CLR_ACK, seq, &r, 1U);
+    can_servo_retract();                    /* 清完故障把臂收回中位(急停时是松轴状态) */
     can_serial_recover();
 
     if ((lc_ref_valid() == 0U) || (oldFault == CANP_F_SELFTEST) ||
@@ -1207,6 +1222,7 @@ static void can_handle_recal(uint8_t seq)
     /* 换皮带: 清参考位/补偿 -> 回零 -> 重新记录凸点 -> 存 Flash */
     s_state = CANP_ST_CALIB;
     app_abort_clear();                     /* 清除上一次急停残留的中止标志 */
+    can_servo_retract();                   /* 标定跑整段行程, 先发一次回中 */
     (void)lc_ref_clear();
     r = lc_scan_run(1U);
     if (r != LC_RESULT_ALL) {
@@ -1282,6 +1298,8 @@ static void can_calib_run(uint8_t seq, uint8_t from_cmd)
         d[1] = 0U;
         can_tx_msg(CANP_R_CALIB, seq, d, 2U);
     }
+
+    can_servo_retract();                   /* 校准跑整段行程, 先发一次回中 */
 
     /* 2) 先回零: 零点不可靠或参考位丢失时用 10RPM, 平时维持 60RPM */
     s_state = CANP_ST_HOMING;
@@ -1551,6 +1569,7 @@ static void can_boot_run(void)
     /* 1) 开机回零: 坐标丢失, 用 10RPM 慢速 */
     s_state = CANP_ST_HOMING;
     motor_enable(1);
+    can_servo_retract();                   /* 回零跑整段行程, 先发一次回中 */
     if (motor_limit_home_slow() == 0U) {
         can_report_event(CANP_EV_SELF_ABORT, CANP_F_HOME_TIMEOUT, CANP_PH_HOME);
         can_report_home_fail(1U);
@@ -1714,13 +1733,8 @@ static void can_exec_task(void)
                 break;
             }
 
-            /* 运动前确保舵机已回中(1500): 防止舵机没收回来就运动、撞物料 */
-            if (servo_ensure_mid() == 0U) {
-                can_report_fault(CANP_F_SERVO_NOACK, CANP_LV_ERR, CANP_SRC_SERVO, 0U);
-                s_result  = CANP_DONE_SERVO_FAIL;
-                s_exec    = EXEC_DONE;
-                break;
-            }
+            /* 运动前把舵机臂收回中位: 只发一次回中指令(不回读) */
+            can_servo_retract();
 
             s_curNo = s_curSlot[s_curIdx];
             mm      = can_slot_mm(s_curNo);
@@ -1987,6 +2001,7 @@ static void can_auto_home_task(void)
     can_report_event(CANP_EV_SELF_START, 0U, 0U);   /* 做之前先通知上位机 */
     app_abort_clear();
     s_state = CANP_ST_HOMING;
+    can_servo_retract();                   /* 回零跑整段行程, 先发一次回中 */
 
     if (motor_limit_home_slow() != 0U) {
         DDL_DelayMS(200U);
