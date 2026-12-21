@@ -1,7 +1,6 @@
 /* ============================================================================
  * EPS 执行设备 CAN 通信 (协议 v3, 见 Eclipse/app/CANv3.txt)
  * ----------------------------------------------------------------------------
- * 需求对应:
  *  1) 开机自动自检: 回零 -> 读已存凸点/补偿 -> 无数据才标定, 失败重试 1 次
  *  2) 一包 1~50 个乱序工位 -> 收到即回 0x83, 内部就近排序 -> 每个工位到位后
  *     自动执行固定舵机动作 -> 整包只回 1 条 0x84
@@ -124,11 +123,12 @@ static int32_t  s_moveStart;              /* 下发运动时的位置 */
 static int32_t  s_moveWant;               /* 本次该走的脉冲数(带符号) */
 static uint16_t s_doneAtMove;             /* 下发运动时的 9F 到位计数 */
 static uint32_t s_posChkMs;               /* 上次位置核对时刻 */
-static uint8_t  s_moveRetry;              /* 本次运动已重发次数(最多 2 次) */
+static uint8_t  s_moveRetry;              /* 本次运动已重发次数(最多 CAN_MOVE_RETRY_MAX 次) */
 static uint8_t  s_readRetry;              /* 读位置失败后的重试轮数 */
-static uint32_t s_moveTmo;                /* 本次运动超时时间(重发后自动延长) */
+static uint32_t s_moveTmo;                /* 本次运动超时时间(硬超时) */
 static uint32_t s_moveLastAct;            /* 上次"下发/重发"指令的时刻 */
 static uint32_t s_progMs;                 /* 执行器最近一次有实质进展的时刻(看门狗用) */
+static uint32_t s_noMoveT0;               /* 位置开始"停在出发位置"的时刻(0=已在动) */
 
 /* ================= 小工具 ================= */
 static uint8_t can_next_seq(void)
@@ -282,6 +282,7 @@ static int32_t can_move_to(int32_t target, uint16_t rpm, uint8_t acc)
     s_doneAtMove = g_motor_done_cnt;       /* 记下出发时的到位计数 */
     s_posChkMs   = SysTick_GetTick();
     s_moveRetry  = 0U;                     /* 本次运动还没重发过 */
+    s_noMoveT0   = 0U;                     /* "没动"计时清零 */
     s_moveTmo    = CAN_MOVE_TIMEOUT_MS;
     s_moveLastAct = SysTick_GetTick();     /* 记下发指令的时刻 */
     s_progMs     = s_moveLastAct;          /* 有新动作下发 = 执行器有进展 */
@@ -341,25 +342,48 @@ void can_idle(void)
     s_busy = 0U;
 }
 
+/* 是否必须"立刻、绝对停止": L3 故障(过流/急停/掉电) 或 0x04 停止请求。
+ * 所有阻塞动作(can_servo_delay / can_servo_cycle / can_move_wait / can_start_park)
+ * 都要在循环里查它, 保证 L3/0x04 之后不会再继续运动、走去下一个工位或回 0。
+ */
+static uint8_t can_stop_now(void)
+{
+    if (s_faultLv >= CANP_LV_FATAL) {
+        return 1U;
+    }
+    return app_abort_active();
+}
+
 static void can_servo_delay(uint32_t ms)
 {
     while (ms-- > 0U) {
+        if (can_stop_now() != 0U) {
+            break;                         /* L3/停止: 立即退出, 不再发后续舵机指令 */
+        }
         can_idle();                        /* 舵机动作 2 秒里也保持通讯 */
         check_task();                      /* 推/回中是电流最大时刻, 这里保持过流检测 */
         DDL_DelayMS(1U);
     }
 }
 
-/* 一个完整舵机动作: 推出 -> 保持 -> 回中 -> 稳定(全程阻塞) */
-static void can_servo_cycle(void)
+/* 一个完整舵机动作: 推出 -> 保持 -> 回中 -> 稳定(全程阻塞)
+ * 返回 1=完整做完 0=中途被 L3/0x04 打断(调用方不要再进下一个工位) */
+static uint8_t can_servo_cycle(void)
 {
     servo_move((uint16_t)CAN_SERVO_PUSH_PWM, (uint16_t)CAN_SERVO_PUSH_MS);
     can_servo_delay(CAN_SERVO_PUSH_MS + CAN_SERVO_GAP_MS);   /* 等推到位 */
+    if (can_stop_now() != 0U) {
+        return 0U;
+    }
     can_servo_delay(CAN_SERVO_HOLD_MS);                      /* 推到位保持 */
 
     servo_move((uint16_t)CAN_SERVO_MID_PWM, (uint16_t)CAN_SERVO_BACK_MS);
     can_servo_delay(CAN_SERVO_BACK_MS + CAN_SERVO_GAP_MS);   /* 等回中到位 */
+    if (can_stop_now() != 0U) {
+        return 0U;
+    }
     can_servo_delay(CAN_SERVO_SETTLE_MS);                    /* 回中后稳定 */
+    return 1U;
 }
 
 /* 阻塞走到指定脉冲并确认到位(1=到位), 用于自检/标定结束后回 0 位 */
@@ -369,6 +393,9 @@ static uint8_t can_move_wait(int32_t pulse, uint16_t rpm, uint8_t acc)
     uint32_t el;
     uint32_t chk = 0U;
 
+    if (can_stop_now() != 0U) {
+        return 0U;                            /* L3/停止: 一步都不走 */
+    }
     if (can_move_to(pulse, rpm, acc) == INT32_MIN) {
         return 0U;                            /* 位置读不到: 本次不动, 直接判失败 */
     }
@@ -377,6 +404,10 @@ static uint8_t can_move_wait(int32_t pulse, uint16_t rpm, uint8_t acc)
         el = SysTick_GetTick() - t0;
         if (el >= CAN_MOVE_TIMEOUT_MS) {
             break;
+        }
+        if (can_stop_now() != 0U) {
+            motor_stop();                     /* L3/停止: 立刻停车退出 */
+            return 0U;
         }
         can_idle();                           /* 收 9F + 服务 CAN(最长 15 秒不失联) */
         if (g_motor_done_cnt != s_doneAtMove) {
@@ -418,8 +449,22 @@ static void can_start_park(uint8_t after_task)
     int32_t d = INT32_MIN;
     uint8_t i;
 
+    /* L3/0x04: 绝对不动, 保持当前位置直接收尾(0x84 由急停/停止路径回) */
+    if (can_stop_now() != 0U) {
+        s_parkMode = 0U;
+        s_exec     = EXEC_IDLE;
+        s_state    = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
+        return;
+    }
+
     /* 回 0 是整段长行程: 先发一次回中, 臂伸着走会撞钢网 */
     can_servo_retract();
+    if (can_stop_now() != 0U) {
+        s_parkMode = 0U;
+        s_exec     = EXEC_IDLE;
+        s_state    = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
+        return;
+    }
 
     s_targetPulse = s_zeroRef;             /* 0 点 = 回零时记下的读数, 不假设它是 0 */
     for (i = 0U; i <= CAN_READ_RETRY_MAX; i++) {
@@ -427,11 +472,21 @@ static void can_start_park(uint8_t after_task)
         if (d != INT32_MIN) {
             break;
         }
+        if (can_stop_now() != 0U) {
+            break;
+        }
         if (i == 0U) {
             can_serial_recover();
         } else {
             DDL_DelayMS(30U);
         }
+    }
+    if ((d != INT32_MIN) && (can_stop_now() != 0U)) {
+        motor_stop();                      /* 指令刚发下去就遇到 L3/停止 */
+        s_parkMode = 0U;
+        s_exec     = EXEC_IDLE;
+        s_state    = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
+        return;
     }
 
     if (d == INT32_MIN) {
@@ -1053,6 +1108,8 @@ static void can_handle_task(uint8_t seq, const uint8_t *d, uint8_t len)
     s_qTail = (uint8_t)((s_qTail + 1U) % CANP_TASK_QUEUE_MAX);
     s_qCnt++;
 
+    app_abort_clear();                     /* 新任务: 清掉上一次 0x04/急停的停止请求 */
+
     ack[1] = n;
     ack[2] = (s_exec != EXEC_IDLE) ? s_qCnt : 0U;  /* 0=立即执行 */
     can_tx_msg(CANP_R_TASK_ACK, seq, ack, 3U);
@@ -1672,6 +1729,15 @@ static void can_exec_task(void)
 {
     uint32_t now = SysTick_GetTick();
 
+    /* L3/0x04 兜底: 不管状态机停在哪一步, 一律停车并回到 IDLE,
+     * 防止阻塞动作返回后把状态"续"回 EXEC_NEXT 继续跑。 */
+    if ((s_exec != EXEC_IDLE) && (can_stop_now() != 0U)) {
+        motor_stop();
+        s_parkMode = 0U;
+        s_exec     = EXEC_IDLE;
+        s_state    = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
+    }
+
     /* 执行器看门狗: 万一状态机长时间不推进(实测有卡在 EXEC_WAIT 里两小时、
      * 既不动作也不报错、队列被上位机灌满只能回"队列满"的情况),
      * 这里强制收尾: 停电机 -> 报位置异常 -> 回 0x84, 让上位机能继续往下走。
@@ -1735,6 +1801,11 @@ static void can_exec_task(void)
 
             /* 运动前把舵机臂收回中位: 只发一次回中指令(不回读) */
             can_servo_retract();
+            if (can_stop_now() != 0U) {
+                s_exec  = EXEC_IDLE;        /* 回中期间遇到 L3/停止: 不再进入运动 */
+                s_state = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
+                break;
+            }
 
             s_curNo = s_curSlot[s_curIdx];
             mm      = can_slot_mm(s_curNo);
@@ -1770,6 +1841,12 @@ static void can_exec_task(void)
                 break;
             }
             s_readRetry = 0U;
+            if (can_stop_now() != 0U) {
+                motor_stop();               /* 指令刚发出去就 L3/停止: 立刻停 */
+                s_exec  = EXEC_IDLE;
+                s_state = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
+                break;
+            }
             s_moveMinMs = can_move_min_ms(d);
             s_moveT0 = now;
             s_state  = CANP_ST_MOVING;
@@ -1779,17 +1856,49 @@ static void can_exec_task(void)
 
         case EXEC_WAIT: {
             uint8_t arrived = 0U;
+            uint8_t posOk   = 0U;
+            int32_t want    = (s_moveWant < 0) ? -s_moveWant : s_moveWant;
 
-            if ((now - s_moveT0) < s_moveMinMs) {
-                break;                          /* 理论时间没到, 不采信到位 */
+            /* L3/0x04: 立刻停车, 不再等待(0x84 已由急停/停止路径上报) */
+            if (can_stop_now() != 0U) {
+                motor_stop();
+                s_parkMode = 0U;
+                s_exec     = EXEC_IDLE;
+                s_state    = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
+                break;
             }
-            /* 优先用驱动主动发来的 9F 到位帧(最可信, 且不用频繁问串口);
-             * 兜底: 每 200ms 才核对一次位置, 避免把串口读乱 */
-            if (g_motor_done_cnt != s_doneAtMove) {
-                arrived = 1U;
-            } else if ((now - s_posChkMs) >= 200U) {
+
+            /* 位置核对: 每 200ms 一次, 不受"理论最短时间"限制,
+             * 长行程也能在 1s 内发现"电机根本没动", 不用等到行程跑完。 */
+            if ((now - s_posChkMs) >= 200U) {
+                int32_t cur;
                 s_posChkMs = now;
-                if (can_moved_ok() != 0U) {
+                cur = can_read_pos();
+                if (cur != MOTOR_ERR_TIMEOUT) {
+                    int32_t moved = cur - s_moveStart;
+                    if (moved < 0) {
+                        moved = -moved;
+                    }
+                    if ((moved > (want - CAN_POS_TOL_PULSE)) &&
+                        (moved < (want + CAN_POS_TOL_PULSE))) {
+                        posOk      = 1U;       /* 已到目标 */
+                        s_noMoveT0 = 0U;
+                    } else if ((want > (2 * CAN_POS_TOL_PULSE)) &&
+                               (moved <= CAN_POS_TOL_PULSE)) {
+                        if (s_noMoveT0 == 0U) {
+                            s_noMoveT0 = now;  /* 还停在出发位置, 开始计时 */
+                        }
+                    } else {
+                        s_noMoveT0 = 0U;       /* 途中: 确实在动 */
+                    }
+                }
+            }
+
+            /* 到位: 必须过了理论最短时间才采信(9F 到位帧 或 位置核对) */
+            if ((now - s_moveT0) >= s_moveMinMs) {
+                if (g_motor_done_cnt != s_doneAtMove) {
+                    arrived = 1U;
+                } else if (posOk != 0U) {
                     arrived = 1U;
                 }
             }
@@ -1817,29 +1926,30 @@ static void can_exec_task(void)
                     s_settleT0 = now;
                     s_exec     = EXEC_SETTLE;    /* 再稳定一下才动舵机 */
                 }
-            } else if ((s_moveRetry < 2U) &&
-                       ((now - s_moveT0) <= s_moveTmo) &&   /*  硬超时必须优先 */
-                       ((now - s_moveLastAct) > (s_moveMinMs + 800U))) {
-                int32_t cur = can_read_pos();
-
-                if ((cur != MOTOR_ERR_TIMEOUT) &&
-                    (cur > (s_moveStart - CAN_POS_TOL_PULSE)) &&
-                    (cur < (s_moveStart + CAN_POS_TOL_PULSE))) {
-                    s_moveRetry++;
-                    can_driver_ready();
-                    if (s_moveWant > 0) {
-                        motor_move(0, (uint32_t)s_moveWant, POS_RPM, POS_ACC,
-                                   MOTOR_MODE_REL_CUR, 0U);
-                    } else if (s_moveWant < 0) {
-                        motor_move(1, (uint32_t)(-s_moveWant), POS_RPM, POS_ACC,
-                                   MOTOR_MODE_REL_CUR, 0U);
-                    }
-                    s_doneAtMove  = g_motor_done_cnt;  /* 旧计数别误触发 */
-                    s_posChkMs    = now;
-                    s_moveLastAct = now;               /* 下次重发至少隔 minMs+0.8s */
-                    s_moveTmo    += 6000U;             /* 超时相应延长 */
-                    s_progMs      = now;               /* 喂看门狗 */
+            } else if ((s_moveRetry < CAN_MOVE_RETRY_MAX) &&
+                       (s_noMoveT0 != 0U) &&
+                       ((now - s_noMoveT0) >= CAN_NO_MOVE_MS) &&
+                       ((now - s_moveT0) <= s_moveTmo)) {
+                /* 位置一直没变(超过 CAN_NO_MOVE_MS): 判"指令没执行", 立刻重发。
+                 * 最后一次重发前先做一次串口/驱动自愈。 */
+                s_moveRetry++;
+                s_noMoveT0 = 0U;
+                if (s_moveRetry >= CAN_MOVE_RETRY_MAX) {
+                    can_serial_recover();
+                } else {
+                    can_driver_ready();        /* 有保护先解除, 否则重发也不动 */
                 }
+                if (s_moveWant > 0) {
+                    motor_move(0, (uint32_t)s_moveWant, POS_RPM, POS_ACC,
+                               MOTOR_MODE_REL_CUR, 0U);
+                } else if (s_moveWant < 0) {
+                    motor_move(1, (uint32_t)(-s_moveWant), POS_RPM, POS_ACC,
+                               MOTOR_MODE_REL_CUR, 0U);
+                }
+                s_doneAtMove  = g_motor_done_cnt;  /* 旧计数别误触发 */
+                s_posChkMs    = now;
+                s_moveLastAct = now;
+                s_progMs      = now;               /* 喂看门狗 */
             } else if ((now - s_moveT0) > s_moveTmo) {
                 int32_t act = motor_read_input_pulses(MOTOR_RX_TIMEOUT_MS);
                 int32_t amm = (act == MOTOR_ERR_TIMEOUT)
@@ -1917,7 +2027,13 @@ static void can_exec_task(void)
             break;
 
         case EXEC_SERVO:
-            can_servo_cycle();                  /* 推出 -> 保持 -> 回中 -> 稳定 */
+            if (can_servo_cycle() == 0U) {
+                /* 舵机动作被 L3/0x04 打断: 不去下一个工位, 不回 0 */
+                motor_stop();
+                s_exec  = EXEC_IDLE;
+                s_state = (s_faultLv >= CANP_LV_FATAL) ? CANP_ST_FAULT : CANP_ST_IDLE;
+                break;
+            }
             s_doneCnt++;
             s_curIdx++;
             s_lastSlot = s_curNo;

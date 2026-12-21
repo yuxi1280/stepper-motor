@@ -16,7 +16,7 @@
 #define CANP_FW_MINOR           (0U)
 
 /* ================= 节点 / ID ================= */
-#define CANP_NODE_ADDR          (1U)          /* 本机节点号 1~3, 与 SLAVE_ADDR 同源 */
+#define CANP_NODE_ADDR          (2U)          /* 本机节点号 1~3, 与 SLAVE_ADDR 同源 */
 #define CANP_NODE_BCAST         (0x000U)      /* 广播节点号 */
 
 #define CANP_ID_HOST_BASE       (0x10000000UL)      /* 上位机 -> 设备 */
