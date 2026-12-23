@@ -1345,7 +1345,7 @@ static void can_calib_run(uint8_t seq, uint8_t from_cmd)
     lc_result_t r;
     uint8_t d[2];
 
-    /* 1) 声明校准中 + 应答 */
+    /*声明校准中 + 应答 */
     s_calibRun = 1U;
     s_state    = CANP_ST_CALIB;
     app_abort_clear();
@@ -1358,7 +1358,7 @@ static void can_calib_run(uint8_t seq, uint8_t from_cmd)
 
     can_servo_retract();                   /* 校准跑整段行程, 先发一次回中 */
 
-    /* 2) 先回零: 零点不可靠或参考位丢失时用 10RPM, 平时维持 60RPM */
+    /*先回零: 零点不可靠或参考位丢失时用 10RPM, 平时维持 60RPM */
     s_state = CANP_ST_HOMING;
     if ((((s_zeroValid == 0U) || (lc_ref_valid() == 0U))
          ? motor_limit_home_slow() : motor_limit_home()) == 0U) {
@@ -1385,7 +1385,7 @@ static void can_calib_run(uint8_t seq, uint8_t from_cmd)
     }
     s_zeroValid = 1U;                      /* 回零+状态+坐标校验通过 */
 
-    /* 3) 慢速扫描 + 与参考位对比(内部 lc_check_ref + lc_update_comp) */
+    /*慢速扫描 + 与参考位对比(内部 lc_check_ref + lc_update_comp) */
     s_state = CANP_ST_CALIB;
     r = lc_scan_run(0U);
     if (r != LC_RESULT_ALL) {
@@ -1414,12 +1414,12 @@ static void can_calib_run(uint8_t seq, uint8_t from_cmd)
         return;
     }
 
-    /* 4) 补偿量落盘(参考位不变) */
+    /*补偿量落盘(参考位不变) */
     if (lc_comp_persist() == 0U) {
         can_report_fault(CANP_F_SELFTEST, CANP_LV_WARN, CANP_SRC_BELT, 1U);
     }
 
-    /* 5) 回 0(校准结束): 零点已知, 用位置模式回 0, 避免全行程撞限位 */
+    /*  回 0(校准结束): 零点已知, 用位置模式回 0, 避免全行程撞限位 */
     s_state = CANP_ST_HOMING;
     if (can_return_to_zero_safe() != 0U) {
         (void)lc_set_base();
@@ -1445,7 +1445,7 @@ static void can_calib_run(uint8_t seq, uint8_t from_cmd)
     s_lastSlot  = 0U;
     s_zeroValid = 1U;
 
-    /* 6) 串口/驱动恢复验证: 失败说明驱动侧彻底失效, 明确上报并判校准失败 */
+    /*串口/驱动恢复验证: 失败说明驱动侧彻底失效, 明确上报并判校准失败 */
     if (can_serial_recover() == 0U) {
         s_state    = CANP_ST_IDLE;
         s_calibRun = 0U;
@@ -1460,7 +1460,7 @@ static void can_calib_run(uint8_t seq, uint8_t from_cmd)
         return;
     }
 
-    /* 7) 上报: 扫描到的凸点只作对比, 补偿量用新值 */
+    /*上报: 扫描到的凸点只作对比, 补偿量用新值 */
     s_state    = CANP_ST_IDLE;
     s_calibRun = 0U;
     can_report_event(CANP_EV_CAL_DONE, 0U, lc_get_check()->valid_cnt);
