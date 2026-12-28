@@ -96,6 +96,11 @@ uint8_t can_link_rx_pop(can_frame_t *f)
     return 1U;
 }
 
+void can_link_flush_rx(void)
+{
+    s_rxTail = s_rxHead;
+}
+
 void can_link_set_accept(can_link_accept_fn_t fn)
 {
     s_accept = fn;
