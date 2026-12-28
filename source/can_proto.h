@@ -11,14 +11,15 @@
 
 
 
-#include "main.h"
+#include <stdint.h>
+#include "can_types.h"
 
 #define CANP_VER                (3U)
 #define CANP_FW_MAJOR           (1U)
 #define CANP_FW_MINOR           (0U)
 
 /* ================= 节点 / ID ================= */
-#define CANP_NODE_ADDR          (1U)          /* 本机节点号 1~3, 与 SLAVE_ADDR 同源 */
+#define CANP_NODE_ADDR          (CAN_NODE_ADDR) /* 本机节点号 1~3, 在 can_types.h 配置 */
 #define CANP_NODE_BCAST         (0x000U)      /* 广播节点号 */
 
 #define CANP_ID_HOST_BASE       (0x10000000UL)      /* 上位机 -> 设备 */

@@ -172,5 +172,5 @@ void     check_clear_overcurrent(void)   { g_check_oc = 0U; s_oc_cnt = 0U; }
 __WEAKDEF void check_overcurrent_action(void)
 {
     /* 总轨 2.5A: L3 致命 -> 立即急停(步进失能 + 舵机释放) 并上报 0x89 */
-    can_raise_fault(CANP_F_OVERCURRENT, CANP_LV_FATAL, CANP_SRC_POWER, check_current_ma());
+    can_raise_fault(CAN_F_OVERCURRENT, CAN_LV_FATAL, CAN_SRC_POWER, check_current_ma());
 }

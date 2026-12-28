@@ -275,7 +275,7 @@ static uint8_t lc_return_zero(void)
     uint8_t  fail_cnt = 0U;
     uint8_t  no_move_valid = 0U;
 
-    can_report_event(CANP_EV_RETURN0, 0U, 0U);
+    can_report_event(CAN_EV_RETURN0, 0U, 0U);
     motor_clear_alarm();
     DDL_DelayMS(20U);
     motor_enable(1);
@@ -288,13 +288,13 @@ static uint8_t lc_return_zero(void)
         /* 读不到位置: 直接反向走满一个行程, 靠限位开关停下(和回零一样可靠) */
         motor_move(1, (uint32_t)LC_TARGET_PULSE, LC_RETURN_RPM, LC_SCAN_ACC,
                    MOTOR_MODE_REL_CUR, 0U);
-        can_report_event(CANP_EV_RETURN0, 4U, 0U);
+        can_report_event(CAN_EV_RETURN0, 4U, 0U);
         no_move_valid = 0U;                    /* 读不到位置: 不做"没走"检测 */
     } else {
         delta = cur - s_base_pulse;
         if ((delta <= LC_ZERO_TOL_PULSE) && (delta >= -LC_ZERO_TOL_PULSE)) {
             lc_stop_settle();                  /* 先停稳, 避免下一轮 FD 被驱动丢弃 */
-            can_report_event(CANP_EV_RETURN0, 1U, 0U);
+            can_report_event(CAN_EV_RETURN0, 1U, 0U);
             return 1U;
         }
         start_pos = cur;                       /* 记下出发位置, 用于"没走"检测 */
@@ -309,7 +309,7 @@ static uint8_t lc_return_zero(void)
             /* 位移离谱: 同样按整行程反向退回 */
             motor_move(1, (uint32_t)LC_TARGET_PULSE, LC_RETURN_RPM, LC_SCAN_ACC,
                        MOTOR_MODE_REL_CUR, 0U);
-            can_report_event(CANP_EV_RETURN0, 5U, 0U);
+            can_report_event(CAN_EV_RETURN0, 5U, 0U);
         }
     }
 
@@ -317,7 +317,7 @@ static uint8_t lc_return_zero(void)
         app_service();                      /* 回零最长 30 秒, 期间照样应答上位机 */
         if (app_abort_active() != 0U) {     /* 急停: 立刻停下 */
             motor_stop();
-            can_report_event(CANP_EV_RETURN0, 3U, 0U);
+            can_report_event(CAN_EV_RETURN0, 3U, 0U);
             return 0U;
         }
         DDL_DelayMS(20U);
@@ -335,7 +335,7 @@ static uint8_t lc_return_zero(void)
             DDL_DelayMS(30U);
             s_base_pulse = 0;
             s_zero_pulse = 0;
-            can_report_event(CANP_EV_RETURN0, 2U, 0U);
+            can_report_event(CAN_EV_RETURN0, 2U, 0U);
             return 1U;
         }
         /* 位置读数: 用 50ms 超时(原来 5ms 太紧, 经常读不到导致一直等) */
@@ -344,7 +344,7 @@ static uint8_t lc_return_zero(void)
             delta = cur - s_base_pulse;
             if ((delta <= LC_ZERO_TOL_PULSE) && (delta >= -LC_ZERO_TOL_PULSE)) {
                 lc_stop_settle();              /* 先停稳, 避免下一轮 FD 被驱动丢弃 */
-                can_report_event(CANP_EV_RETURN0, 1U, 0U);
+                can_report_event(CAN_EV_RETURN0, 1U, 0U);
                 return 1U;
             }
             /* 电机没走检测: 位置一直停在出发位置(容差内), 说明堵转没动 */
@@ -353,7 +353,7 @@ static uint8_t lc_return_zero(void)
                     no_move_t += 20U;
                     if (no_move_t >= LC_RETURN_NO_MOVE_MS) {
                         motor_stop();
-                        can_report_event(CANP_EV_RETURN0, 6U, 0U);
+                        can_report_event(CAN_EV_RETURN0, 6U, 0U);
                         return 0U;
                     }
                 } else {
@@ -373,7 +373,7 @@ static uint8_t lc_return_zero(void)
     motor_stop();
     motor_stop();
     motor_stop();
-    can_report_event(CANP_EV_RETURN0, 3U, 0U);
+    can_report_event(CAN_EV_RETURN0, 3U, 0U);
     return 0U;
 }
 
@@ -392,7 +392,7 @@ static uint8_t lc_scan_pass(uint8_t pass)
     s_pass_edges = 0U;
     last_act = lc_sensor_active();
     /* RESULT = 本轮开始时传感器电平(诊断用), DETAIL = 轮次 */
-    can_report_event(CANP_EV_PASS_START, last_act, pass);
+    can_report_event(CAN_EV_PASS_START, last_act, pass);
 
     /* 每轮开始前先把驱动"解锁": 只发 enable 是不够的,
      * 堵转/过流保护一旦锁存, enable 会被忽略 -> 指令发下去电机不动
@@ -464,7 +464,7 @@ static uint8_t lc_scan_pass(uint8_t pass)
             motor_stop();
             motor_stop();
             motor_stop();
-            can_report_event(CANP_EV_PASS_DONE, 0xFFU, s_pass_edges);
+            can_report_event(CAN_EV_PASS_DONE, 0xFFU, s_pass_edges);
             return 0U;
         }
 
@@ -479,7 +479,7 @@ static uint8_t lc_scan_pass(uint8_t pass)
                 if ((raw - s_base_pulse) > (LC_TARGET_PULSE + (LC_ARRIVE_TOL_PULSE * 10))) {
                     motor_stop();
                     motor_stop();
-                    can_report_event(CANP_EV_PASS_DONE, 0xFEU, s_pass_edges);
+                    can_report_event(CAN_EV_PASS_DONE, 0xFEU, s_pass_edges);
                     return 0U;
                 }
                 /* 电机没走检测: 位置一直没离开出发位置(容差内), 说明堵转没动 */
@@ -490,7 +490,7 @@ static uint8_t lc_scan_pass(uint8_t pass)
                             motor_stop();
                             motor_stop();
                             motor_stop();
-                            can_report_event(CANP_EV_PASS_DONE, 0xFFU, s_pass_edges);
+                            can_report_event(CAN_EV_PASS_DONE, 0xFFU, s_pass_edges);
                             return 0U;
                         }
                     } else {
@@ -504,7 +504,7 @@ static uint8_t lc_scan_pass(uint8_t pass)
     motor_stop();
     motor_stop();
     motor_stop();
-    can_report_event(CANP_EV_PASS_DONE, (uint8_t)lc_confirmed_count(), s_pass_edges);
+    can_report_event(CAN_EV_PASS_DONE, (uint8_t)lc_confirmed_count(), s_pass_edges);
 
     /* 扫描结束主动软复位串口/驱动: 高频查询后串口可能短暂卡住,
      * 否则下一轮回 0 时读位置会持续失败(每轮 50ms 超时把 30s 拖成 150s)。 */
@@ -1091,7 +1091,7 @@ static lc_result_t lc_scan_all(uint8_t do_home)
                 /* 回零已完成 0x0A 清零, 坐标就是 0 */
                 s_base_pulse = 0;
                 s_zero_pulse = 0;
-                can_report_event(CANP_EV_RETURN0, 2U, 0U);
+                can_report_event(CAN_EV_RETURN0, 2U, 0U);
             }
         }
         if (lc_scan_pass(pass) == 0U) {

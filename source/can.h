@@ -2,24 +2,18 @@
 #define __CAN_H__
 
 #include "main.h"
-#include "can_proto.h"
+#include "can_types.h"
+#include "can_proto_if.h"
 
 /* ============================================================================
- * CAN 协议
+ * EPS 执行设备 CAN 业务接口 (协议无关)
  * ----------------------------------------------------------------------------
- * 物理层 : CAN 2.0B, 29 位扩展帧, 1 Mbps
- * 帧结构 : [CMD][SEQ(bit7=MORE)][LEN][DATA<=5B], 一条消息 1~11 帧
- * 设备ID : 上位机->设备 0x10000000|节点号, 设备->上位机 0x00000100|节点号
- * 功能   : 心跳、工位任务(1~50 个, 自排队+就近排序)、固定舵机动作、
- *          自检/标定、脉冲补偿上报、故障分级上报与清除
+ * 链路层 : can_link.c     (硬件/中断/收发队列)
+ * 协议层 : can_proto_v3.c (当前 v3, 见 Eclipse/app/CANv3.txt; 换协议只换适配器)
+ * 业务层 : can_app.c      (队列/状态机/自检/标定/故障分级)
+ *
+ * 本机节点地址在 can_types.h 里的 CAN_NODE_ADDR 配置(1~3)。
  * ========================================================================== */
-
-/* 本机节点地址(1~3)：三块板只需要改这一处 */
-#define SLAVE_ADDR              (CANP_NODE_ADDR)
-
-/* 收发缓冲 */
-#define CAN_TX_RING_SIZE        (64U)
-#define CAN_RX_QUEUE_SIZE       (48U)     /* 50 工位包 11 帧 + 心跳, 必须够深 */
 
 /* ================= 调试开关 =================
  * 心跳超时监控: 1=打开(整机出厂必须为 1), 0=关闭(CAN 盒台架调试用)
@@ -92,20 +86,17 @@ void can_idle(void);
  * 返回 1=恢复成功 0=4 轮都读不到(驱动侧彻底失效)。 */
 uint8_t can_serial_recover(void);
 
-/* ---- 发送 ---- */
-void can_tx_msg(uint8_t cmd, uint8_t seq, const uint8_t *p, uint8_t len);
-
-/* ---- 主动上报 ---- */
-void can_report_comp(void);                                    /* 0x8A 补偿量 */
-void can_report_points(void);                                  /* 0x8C 全部凸点位置(标定完/开机) */
-void can_report_event(uint8_t ev, uint8_t res, uint8_t detail);/* 0x88 自检事件 */
-void can_report_fault(uint8_t code, uint8_t lv, uint8_t src, uint16_t param); /* 0x89 */
+/* ---- 主动上报 (语义接口, 线上编码由当前协议适配器决定) ---- */
+void can_report_comp(void);                                    /* 补偿量 */
+void can_report_points(void);                                  /* 全部凸点位置(标定完/开机) */
+void can_report_event(uint8_t ev, uint8_t res, uint8_t detail);/* 自检/标定事件 */
+void can_report_fault(uint8_t code, uint8_t lv, uint8_t src, uint16_t param); /* 故障 */
 
 /* ---- 故障 ---- */
 void    can_raise_fault(uint8_t code, uint8_t lv, uint8_t src, uint16_t param);
 void    can_estop(void);                   /* 急停: 步进失能 + 舵机释放 + 清队列 */
 uint8_t can_fault_code(void);              /* 当前故障码, 0=无 */
 uint8_t can_is_fault(void);                /* 1=当前处于故障态 */
-void    can_report_debug(void);            /* 0x8F 调试信息(寄存器/计数快照) */
+void    can_report_debug(void);            /* 调试信息快照(诊断用) */
 
 #endif /* __CAN_H__ */
