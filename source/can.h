@@ -28,7 +28,7 @@
  * 正式 24h = 24*60*60*1000, 测试用 20min。
  * 到点且队列空闲时自动触发一次校准(慢速扫描对比参考位 -> 更新并持久化补偿)。
  */
-#define CAN_CALIB_PERIOD_MS     (20UL * 60UL * 1000UL)
+#define CAN_CALIB_PERIOD_MS     (20UL * 60UL * 60UL * 1000UL)
 
 /* 零点无效(驱动保护/回零失败)后, 固件自动做一次 10RPM 慢速回零的重试间隔。
  * 不需要上位机参与; 开始前会发 0x88 SELF_START, 成功后发 SELF_DONE。

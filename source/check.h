@@ -10,6 +10,7 @@
  *   Vout = I × 0.02 × 50 = I × 1.0 (V/A)   =>  1A = 1.0V
  * ADC: HC32F460 ADC1, 12bit, Vref = 3.3V
  *   I(mA) = ADC_raw × 3300 / 4095    量程 0~3300mA
+ * 电流检测只放在了舵机这一条路上，所以只检测舵机
  * ========================================================================== */
 #define CHECK_ADC_PORT        (GPIO_PORT_B)
 #define CHECK_ADC_PIN         (GPIO_PIN_01)
