@@ -30,6 +30,7 @@ static uint16_t s_line_len;
 /* ---------------- 回读状态 ---------------- */
 volatile servo_status_t g_servo_st;
 volatile uint32_t       g_servo_ok_cnt;
+volatile uint32_t       g_servo_tx_err;
 
 /* ==================== 硬件层: USART3 中断 ====================
  * 必须与驱动弱符号同名, 不能改名:
@@ -92,17 +93,12 @@ static void servo_start_tx(void)
 
 /* ==================== 底层发送(内部) ==================== */
 
-/* 入队 1 字节并启动发送(缓冲满则等待中断腾空间) */
-static void servo_send_byte(uint8_t c)
+/* 环形缓冲剩余空间(留 1 字节区分空/满) */
+static uint16_t servo_tx_free(void)
 {
-    uint16_t next = SERVO_TX_NEXT(s_tx_tail);
-
-    while (next == s_tx_head) {
-        /* 缓冲满: 等待发送中断推进 head */
-    }
-    s_tx[s_tx_tail] = (char)c;
-    s_tx_tail = next;
-    servo_start_tx();
+    uint16_t used = (uint16_t)((s_tx_tail + SERVO_TX_BUF_SIZE - s_tx_head) &
+                               SERVO_TX_MASK);
+    return (uint16_t)((SERVO_TX_BUF_SIZE - 1U) - used);
 }
 
 /* ==================== 组帧 ==================== */
@@ -119,12 +115,15 @@ static char *servo_fmt_u(char *dst, uint32_t val, uint8_t digits)
     return &dst[digits];
 }
 
-/* 发送 '#ID(3位)P + body + !' */
+/* 发送 '#ID(3位)P + body + !'
+ * 整帧预留空间后一次性入队: 空间不够就整帧丢弃并记错误, 绝不发出残帧。 */
 static void servo_send_cmd(const char *body)
 {
     char buf[16];
     char *p = buf;
     const char *q;
+    uint16_t len;
+    uint16_t i;
 
     *p++ = '#';
     p = servo_fmt_u(p, SERVO_ID, 3U);
@@ -133,11 +132,17 @@ static void servo_send_cmd(const char *body)
         *p++ = *q;
     }
     *p++ = '!';
+    len = (uint16_t)(p - buf);
 
-    q = buf;                             /* 逐字节入队 */
-    while (p != (char *)q) {
-        servo_send_byte((uint8_t)*q++);
+    if (servo_tx_free() < len) {
+        g_servo_tx_err++;                /* 缓冲不够: 整帧放弃, 调用方可检测 */
+        return;
     }
+    for (i = 0U; i < len; i++) {
+        s_tx[s_tx_tail] = buf[i];
+        s_tx_tail = SERVO_TX_NEXT(s_tx_tail);
+    }
+    servo_start_tx();
 }
 
 /* ==================== 位置控制 ==================== */
@@ -211,13 +216,16 @@ static void servo_parse_frame(const char *s, uint16_t len)
         return;
     }
 
-    /* 位置回读: #000P1500!  (至少 6 字节, 第 5 个字符为 'P') */
-    if ((len >= 6U) && (s[0] == '#') && (s[4] == 'P')) {
+    /* 位置回读: #000P1500! 固定 10 字节。
+     * 单总线会把自己发出的 #000P1500T0200! 回显回来, 必须要求正好是
+     * "位置回读"帧(长度 10 且全为数字), 否则会把指令回显误当位置反馈。
+     */
+    if ((len == 10U) && (s[0] == '#') && (s[4] == 'P') &&
+        (s[5] >= '0') && (s[5] <= '9') && (s[6] >= '0') && (s[6] <= '9') &&
+        (s[7] >= '0') && (s[7] <= '9') && (s[8] >= '0') && (s[8] <= '9')) {
         p = &s[5];
-        if ((p[0] >= '0') && (p[0] <= '9')) {
-            g_servo_st.position   = (uint16_t)servo_parse_u(&p);
-            g_servo_st.last_reply = SERVO_REPLY_POS;
-        }
+        g_servo_st.position   = (uint16_t)servo_parse_u(&p);
+        g_servo_st.last_reply = SERVO_REPLY_POS;
     }
     /* 其它回帧本版不解析, 直接忽略 */
 }
@@ -263,6 +271,7 @@ void servo_init(void)
     s_rx_tail  = 0U;
     s_line_len = 0U;
     g_servo_st.last_reply = SERVO_REPLY_NONE;
+    g_servo_tx_err = 0U;
 
     /* 2. 使能 USART3 时钟 */
     LL_PERIPH_WE(LL_PERIPH_FCG);
@@ -298,6 +307,14 @@ void servo_flush_rx(void)
 {
     s_rx_head  = s_rx_tail;     /* 丢弃残留字节 */
     s_line_len = 0U;
+}
+
+uint32_t servo_tx_error_take(void)
+{
+    uint32_t e = g_servo_tx_err;
+
+    g_servo_tx_err = 0U;
+    return e;
 }
 
 uint8_t servo_wait_reply(uint8_t reply, uint32_t timeout_ms)

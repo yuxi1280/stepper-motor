@@ -13,6 +13,19 @@
 static uint8_t s_motor_addr = MOTOR_ADDR_DEFAULT;
 static uint8_t s_motor_chk  = MOTOR_CHECK_BYTE;
 static uint8_t s_rxFailCnt  = 0U;        /* 连续收不到应答的次数(用于串口自愈) */
+static uint8_t s_last_tx_ok;
+static uint8_t s_stop_queued;
+static uint8_t s_home_active;
+static uint8_t s_home_servicing;
+static uint8_t s_home_err;
+static uint8_t s_fd_reply;
+static uint8_t s_actLen;
+static motor_departure_t s_departure = {
+    .first_ms = UINT16_MAX, .stable_ms = UINT16_MAX, .delta = MOTOR_ERR_TIMEOUT
+};
+static uint8_t s_depart_misses;
+static uint32_t s_depart_start;
+static uint16_t s_release_start;          /* 相对起步的毫秒数，UINT16_MAX=仍闭合 */
 
 /* 读驱动状态(可指定超时/重试): 回零循环里用短超时, 避免读状态期间电机盲走 */
 static uint16_t motor_read_faults_to(uint32_t timeout_ms, uint8_t tries);
@@ -39,6 +52,10 @@ void motor_tx(uint8_t addr, uint8_t code, const uint8_t *data, uint8_t len)
     uint8_t frame[20];
     uint8_t i = 0U;
 
+    if ((len > (sizeof(frame) - 3U)) || ((len != 0U) && (data == NULL))) {
+        s_last_tx_ok = 0U;
+        return;
+    }
     frame[i++] = addr;
     frame[i++] = code;
     while (len--) {
@@ -46,8 +63,13 @@ void motor_tx(uint8_t addr, uint8_t code, const uint8_t *data, uint8_t len)
     }
     frame[i++] = s_motor_chk;
 
-    uart_send_data(MOTOR_UART_IDX, frame, i);
+    s_last_tx_ok = uart_try_send_data(MOTOR_UART_IDX, frame, i);
+    if ((s_last_tx_ok == 0U) && (s_home_active != 0U) && (s_home_err == MOTOR_HOME_ERR_NONE)) {
+        s_home_err = MOTOR_HOME_ERR_TX;
+    }
 }
+
+uint8_t motor_last_tx_ok(void) { return s_last_tx_ok; }
 
 /* ================= 地址/校验配置 ================= */
 void motor_set_addr(uint8_t addr) { s_motor_addr = addr; }
@@ -64,7 +86,11 @@ void motor_enable(uint8_t en)
 void motor_stop(void)
 {
     uint8_t d[2] = { 0x98U, 0x00U };
+    if (motor_limit_departing()) {
+        s_departure.status = MOTOR_DEPART_CANCELLED;
+    }
     motor_tx(s_motor_addr, 0xFEU, d, 2U);       /* FE 98 sync */
+    s_stop_queued = s_last_tx_ok;
 }
 
 void motor_home(uint8_t mode)
@@ -110,8 +136,15 @@ void motor_move(int8_t dir, uint32_t mag_pulse, uint16_t rpm,
     d[8] = mode;
     d[9] = sync;
 
+    s_actLen = 0U;              /* 上一条残缺应答不能跨到新的 FD */
+    s_fd_reply = 0U;
+    if (motor_limit_departing()) {
+        s_departure.status = MOTOR_DEPART_CANCELLED;
+    }
     motor_tx(s_motor_addr, 0xFDU, d, 10U);
 }
+
+uint8_t motor_fd_reply(void) { return s_fd_reply; }
 
 void motor_move_abs(int32_t pulse, uint16_t rpm, uint8_t acc)
 {
@@ -199,287 +232,377 @@ uint8_t motor_limit_is_active(void)
     return motor_limit_active();
 }
 
-/* ---- 回零结果(供 can.c 上报 0x89) ---- */
-static uint8_t  s_home_err    = MOTOR_HOME_ERR_NONE;
-static uint16_t s_home_faults = MOTOR_FLT_NONE;
+/* 一次回零只允许下发一次 F6。触限、保护、通信异常都不能返回寻零阶段。 */
+static uint8_t  s_home_stage;
+static uint8_t  s_home_limit;
+static uint8_t  s_home_status = 0xFFU;
+static uint8_t  s_home_org    = 0xFFU;
+static uint16_t s_home_faults;
+static uint32_t s_stop_start;
+static uint8_t  s_return_confirm;      /* 轮间按坐标停车时仍须抢占处理迟到的 PB4 */
+static uint8_t  s_limit_held;
+static uint8_t  s_limit_hit;
 
-uint8_t  motor_home_last_error(void)  { return s_home_err; }
-uint16_t motor_home_last_faults(void) { return s_home_faults; }
+uint8_t  motor_home_last_error(void)       { return s_home_err; }
+uint16_t motor_home_last_faults(void)      { return s_home_faults; }
+uint8_t  motor_home_last_stage(void)       { return s_home_stage; }
+uint8_t  motor_home_last_status(void)      { return s_home_status; }
+uint8_t  motor_home_last_home_status(void) { return s_home_org; }
+uint8_t  motor_home_last_limit(void)       { return s_home_limit; }
 
-/* 读位置(带重试): 1=成功 */
-static uint8_t motor_try_read_pos(int32_t *pos, uint8_t tries, uint32_t timeout_ms)
+static void motor_home_reset(uint8_t stage)
 {
-    uint8_t i;
-    int32_t v;
-
-    for (i = 0U; i < tries; i++) {
-        v = motor_read_input_pulses(timeout_ms);
-        if (v != MOTOR_ERR_TIMEOUT) {
-            *pos = v;
-            return 1U;
-        }
-        DDL_DelayMS(5U);
-    }
-    return 0U;
-}
-
-/* 解除驱动保护 + 重新使能(0x0E 之后驱动会失能, 必须再发 F3) */
-static void motor_driver_unlock(void)
-{
-    motor_stop();
-    DDL_DelayMS(20U);
-    motor_clear_alarm();
-    DDL_DelayMS(20U);
-    motor_enable(1U);
-    DDL_DelayMS(100U);
-}
-
-/* 限位触发后的收尾: 停稳确认 -> 解保护/使能 -> 驱动状态校验 -> 0x0A -> 坐标回读校验。
- * 任何一步不通过都判失败: 驱动保护/松轴时 0x0A 可能被忽略, 不能假装回零成功。
- */
-static uint8_t motor_home_finish(void)
-{
-    uint8_t  i;
-    uint8_t  still   = 0U;
-    uint8_t  pos_ok  = 0U;
-    int16_t  spd;
-    int32_t  p       = 0;
-    int32_t  last_p  = 0;
-    uint16_t f;
-
-    /* 1) 停稳: 速度=0 或位置连续不变, 累计确认 3 次 */
-    for (i = 0U; i < 10U; i++) {
-        spd = motor_read_speed_rpm(MOTOR_RX_TIMEOUT_MS);
-        if ((spd != INT16_MIN) && (spd == 0)) {
-            still++;
-        } else if (motor_try_read_pos(&p, 1U, MOTOR_RX_TIMEOUT_MS) != 0U) {
-            int32_t d = p - last_p;
-            if ((pos_ok != 0U) && (d <= 2) && (d >= -2)) {
-                still++;
-            }
-            last_p = p;
-            pos_ok  = 1U;
-        }
-        if (still >= 3U) {
-            break;
-        }
-        DDL_DelayMS(20U);
-    }
-    if (still < 3U) {
-        motor_stop();
-        s_home_err = MOTOR_HOME_ERR_NOSTOP;
-        return 0U;
-    }
-
-    /* 2) 解保护 + 重新使能 */
-    motor_clear_alarm();
-    DDL_DelayMS(20U);
-    motor_enable(1U);
-    DDL_DelayMS(50U);
-
-    /* 3) 驱动自身保护/松轴/状态读不到 -> 不允许定点 */
-    f = motor_read_faults();
-    if ((f & MOTOR_FLT_FAIL_MASK) != 0U) {
-        s_home_faults = f;
-        s_home_err    = MOTOR_HOME_ERR_DRIVER;
-        return 0U;
-    }
-    s_home_faults = f;                     /* 只含 Oac_TF 等非致命位, 供上报 */
-
-    /* 4) 坐标清零 + 回读校验(读回异常时重发一次 0x0A) */
-    for (i = 0U; i < 2U; i++) {
-        motor_zero_pos();
-        DDL_DelayMS(50U);
-        if (motor_try_read_pos(&p, 2U, MOTOR_RX_TIMEOUT_MS) == 0U) {
-            continue;
-        }
-        if ((p <= MOTOR_HOME_ZERO_TOL_PULSE) && (p >= -MOTOR_HOME_ZERO_TOL_PULSE)) {
-            return 1U;
-        }
-    }
-    s_home_err = MOTOR_HOME_ERR_POS;
-    return 0U;
-}
-
-/* 单次归零: 逼近限位 -> 停稳/状态校验 -> 清零,
- * 返回 1=成功 0=失败(原因见 motor_home_last_error/faults)
- */
-static uint8_t motor_limit_home_once(uint16_t rpm, uint32_t timeout_ms)
-{
-    uint32_t tick       = 0U;
-    uint32_t chk_ms     = 0U;
-    uint32_t fault_ms   = 0U;
-    uint32_t no_move_t  = 0U;
-    int32_t  start_pos  = 0;
-    int32_t  cur        = 0;
-    int32_t  d          = 0;
-    uint8_t  resend_cnt = 0U;
-    uint8_t  stat_fail  = 0U;
-    uint8_t  pos_valid  = 0U;
-    uint16_t f;
-
+    s_home_stage  = stage;
     s_home_err    = MOTOR_HOME_ERR_NONE;
     s_home_faults = MOTOR_FLT_NONE;
+    s_home_limit  = 0U;
+    s_home_status = 0xFFU;
+    s_home_org    = 0xFFU;
+}
 
-    /* 开机先解保护 + 使能; 保护清不掉直接失败, 不要带着保护空跑 */
-    motor_driver_unlock();
-    f = motor_read_faults();
-    if ((f != MOTOR_FLT_NONE) && (f != MOTOR_FLT_READ)) {
-        motor_driver_unlock();             /* 再清一次 */
-        f = motor_read_faults();
+void motor_home_begin_return(void)
+{
+    if (s_home_active == 0U) {
+        motor_home_reset(MOTOR_HOME_STAGE_SEEK);
+        s_stop_queued = 0U;
     }
-    if ((f & MOTOR_FLT_FAIL_MASK) != 0U) {
-        s_home_faults = f;
-        s_home_err    = MOTOR_HOME_ERR_DRIVER;
+}
+
+void motor_home_fail_return(uint8_t err)
+{
+    if (s_home_err == MOTOR_HOME_ERR_NONE) {
+        s_home_err = err;
+    }
+}
+
+/* 仅查输入，不调用 CAN。串口收帧期间也能在第一次采到低电平时立即停车。 */
+static uint8_t motor_home_poll(void)
+{
+    if (app_abort_active() != 0U) {
+        motor_home_fail_return(MOTOR_HOME_ERR_ABORT);
+    }
+    if (s_home_err != MOTOR_HOME_ERR_NONE) {
         return 0U;
     }
-
-    /* 已经停在限位上: 直接走收尾校验 */
-    if (motor_limit_active()) {
-        motor_stop();
-        DDL_DelayMS(20U);
-        return motor_home_finish();
-    }
-
-    /* 起始位置: 读不到也能继续回零(靠限位 + 每秒驱动状态检查保护),
-     * 只是暂时不做"没走"检测; 后面读到位置再补上起点。 */
-    if (motor_try_read_pos(&start_pos, 3U, MOTOR_RX_TIMEOUT_MS) != 0U) {
-        pos_valid = 1U;
-    }
-
-    /* 速度模式向负方向匀速逼近限位 */
-    motor_speed(1, rpm, MOTOR_LIMIT_ACC);
-
-    while (motor_limit_active() == 0U) {
-        app_service();                     /* 回零最长 30 秒, 期间照样应答上位机 */
-        if (app_abort_active() != 0U) {    /* 急停: 立刻停下 */
+    if (s_home_stage <= MOTOR_HOME_STAGE_SEEK) {
+        if ((s_home_limit == 0U) && motor_limit_active()) {
+            s_home_limit = 1U;
+            s_limit_held = 1U;
             motor_stop();
-            s_home_err = MOTOR_HOME_ERR_ABORT;
+        }
+        if (s_home_limit != 0U) {
             return 0U;
         }
-        DDL_DelayMS(1);
-        tick++;
+    }
+    if (((s_home_stage == MOTOR_HOME_STAGE_STOP) || (s_return_confirm != 0U)) &&
+        ((SysTick_GetTick() - s_stop_start) >= MOTOR_STOP_CONFIRM_MS)) {
+        motor_home_fail_return(MOTOR_HOME_ERR_NOSTOP);
+        return 0U;
+    }
+    if ((s_home_stage >= MOTOR_HOME_STAGE_LIMIT) && !motor_limit_active()) {
+        motor_home_fail_return(MOTOR_HOME_ERR_LIMIT);
+        return 0U;
+    }
+    return 1U;
+}
 
-        if (tick >= timeout_ms) {
-            motor_stop();
-            s_home_err = MOTOR_HOME_ERR_TIMEOUT;
+/* 回调不得嵌套查询或启动第二次回零。 */
+static void motor_home_service(void)
+{
+    s_home_servicing = 1U;
+    app_service();
+    s_home_servicing = 0U;
+}
+
+static uint8_t motor_home_wait(uint32_t ms)
+{
+    uint32_t t0 = SysTick_GetTick();
+
+    do {
+        if (!motor_home_poll()) {
             return 0U;
         }
-
-        /* 每 1s 读一次驱动状态: 驱动自己过流/堵转/松轴时立刻停, 不要继续顶。
-         * 用 5ms 短超时, 保证查询期间电机最多盲走 0.3mm(60RPM).
-         * 连续 3 秒都读不到状态 -> 认为通讯/驱动失效, 直接停, 不能盲走。
-         */
-        if (++fault_ms >= 1000U) {
-            fault_ms = 0U;
-            f = motor_read_faults_to(MOTOR_HOME_RX_TIMEOUT_MS, 1U);
-            if ((f & MOTOR_FLT_ZERO_BAD) != 0U) {
-                motor_stop();
-                s_home_faults = f;
-                s_home_err    = MOTOR_HOME_ERR_DRIVER;
-                return 0U;
-            }
-            if (f == MOTOR_FLT_READ) {
-                if (++stat_fail >= 3U) {
-                    motor_stop();
-                    s_home_faults = MOTOR_FLT_READ;
-                    s_home_err    = MOTOR_HOME_ERR_DRIVER;
-                    return 0U;
-                }
-            } else {
-                stat_fail = 0U;
-            }
+        motor_home_service();
+        if (!motor_home_poll()) {
+            return 0U;
         }
-
-        /* 每 100ms 读一次位置: 没走检测; 读不到只暂停该检测,
-         * 限位与 1s 驱动状态检查仍然有效, 不再像以前那样关掉保护后死顶。
-         */
-        if (++chk_ms >= 100U) {
-            chk_ms = 0U;
-            if (motor_try_read_pos(&cur, 1U, MOTOR_HOME_RX_TIMEOUT_MS) != 0U) {
-                if (pos_valid == 0U) {
-                    start_pos = cur;       /* 第一次读到: 从现在开始做没走检测 */
-                    pos_valid = 1U;
-                }
-                d = cur - start_pos;
-                if (d < 0) {
-                    d = -d;
-                }
-                if (d <= MOTOR_NO_MOVE_TOL_PULSE) {
-                    no_move_t += 100U;
-                    if (no_move_t >= MOTOR_NO_MOVE_MS) {
-                        /* 先停车再读完整状态, 避免读状态期间继续顶着走 */
-                        motor_stop();
-                        DDL_DelayMS(10U);
-                        f = motor_read_faults();
-                        if ((resend_cnt < MOTOR_RESEND_MAX) && ((f & MOTOR_FLT_FAIL_MASK) == 0U)) {
-                            /* 没保护、位置确实没动: 解保护 + 重发一次 F6 */
-                            resend_cnt++;
-                            no_move_t = 0U;
-                            motor_driver_unlock();
-                            motor_speed(1, rpm, MOTOR_LIMIT_ACC);
-                            if (motor_try_read_pos(&start_pos, 2U, MOTOR_HOME_RX_TIMEOUT_MS) == 0U) {
-                                pos_valid = 0U;    /* 读不到: 暂停没走检测, 靠状态检查 */
-                            } else {
-                                pos_valid = 1U;
-                            }
-                        } else {
-                            motor_stop();
-                            s_home_faults = f;
-                            s_home_err    = ((f & MOTOR_FLT_FAIL_MASK) != 0U)
-                                            ? MOTOR_HOME_ERR_DRIVER : MOTOR_HOME_ERR_TIMEOUT;
-                            return 0U;
-                        }
-                    }
-                } else {
-                    no_move_t = 0U;
-                }
-            }
-        }
-    }
-
-    /* 撞到限位: 停 -> 停稳/状态/坐标校验 */
-    motor_stop();
-    DDL_DelayMS(20U);
-    return motor_home_finish();
-}
-
-/* 顶死后反方向退一段: 让限位开关重新落在撞块前方, 再回零才能识别到限位.
- * 不解这个死锁时, 车架停在开关之后, 后续每次回零都会继续往死点顶.
- */
-static void motor_home_backoff(void)
-{
-    motor_driver_unlock();
-    motor_move(0, (uint32_t)MOTOR_HOME_BACKOFF_PULSE, 120U, 100U, MOTOR_MODE_REL_CUR, 0U);
-    DDL_DelayMS(1200U);                    /* 8mm @120RPM 约 0.13s, 留足加减速 */
-    motor_stop();
-    DDL_DelayMS(100U);
-    motor_driver_unlock();
-}
-
-/* 归零 + 状态校验: 失败原因/状态位保存下来供 can.c 上报 0x89 */
-static uint8_t motor_limit_home_run(uint16_t rpm, uint32_t timeout_ms)
-{
-    uint8_t try;
-
-    for (try = 0U; try <= MOTOR_HOME_PWR_RETRY; try++) {
-        if (motor_limit_home_once(rpm, timeout_ms) != 0U) {
+        if ((SysTick_GetTick() - t0) >= ms) {
             return 1U;
         }
-        /* 驱动堵转/过流/过热: 先退让再重试一次(解开"车架卡在开关之后"的死锁) */
-        if ((s_home_faults & (MOTOR_FLT_STALL | MOTOR_FLT_OVERCURR | MOTOR_FLT_OVERTEMP)) != 0U) {
-            if (try < MOTOR_HOME_PWR_RETRY) {
-                motor_home_backoff();
-            }
-            continue;
+        DDL_DelayMS(1U);
+    } while (1);
+}
+
+/* 先确认最后一个停止位已经发出，再留出命令间隔。FE 不受此等待限制。 */
+static uint8_t motor_home_gap(void)
+{
+    uint32_t t0 = SysTick_GetTick();
+
+    while (uart_tx_empty(MOTOR_UART_IDX) == 0U) {
+        if ((SysTick_GetTick() - t0) >= MOTOR_HOME_TX_TIMEOUT_MS) {
+            motor_home_fail_return(MOTOR_HOME_ERR_TX);
+            return 0U;
         }
-        /* 超时(电机没走/限位没找到)或驱动可恢复故障: 重新使能后再试一次 */
-        if ((s_home_err != MOTOR_HOME_ERR_DRIVER) && (s_home_err != MOTOR_HOME_ERR_TIMEOUT)) {
-            return 0U;                     /* 停不稳/坐标校验失败/被中止: 不重试 */
+        if (!motor_home_wait(1U)) {
+            return 0U;
         }
-        motor_driver_unlock();
     }
-    return 0U;
+    return motor_home_wait(MOTOR_HOME_FRAME_GAP_MS);
+}
+
+static uint8_t motor_home_check_driver(void)
+{
+    uint16_t f = motor_read_faults_to(MOTOR_HOME_RX_TIMEOUT_MS, 1U);
+    if ((s_home_limit != 0U) && (s_home_stage <= MOTOR_HOME_STAGE_SEEK) &&
+        ((s_home_faults & MOTOR_FLT_FAIL_MASK) == 0U) && ((f & MOTOR_FLT_ZERO_BAD) == 0U)) {
+        return 0U;  /* 查询被触限抢占，停稳后再完整检查 */
+    }
+    s_home_faults = f;
+    if ((f & MOTOR_FLT_FAIL_MASK) != 0U) {
+        motor_home_fail_return(MOTOR_HOME_ERR_DRIVER);
+        return 0U;
+    }
+    return 1U;
+}
+
+/* 与输入脉冲采用同一静止容差。Emm 的单圈编码器读数可能跨 0/65535。 */
+#define MOTOR_STILL_PULSES 2U
+static uint8_t motor_feedback_still(int32_t now, int32_t previous)
+{
+#if (MOTOR_POS_MODE == MOTOR_POS_MODE_ENCODER)
+    uint32_t diff = (uint16_t)((uint16_t)now - (uint16_t)previous);
+    if (diff > 32768U) {
+        diff = 65536U - diff;
+    }
+    return (diff <= ((MOTOR_STILL_PULSES * 65536U + MOTOR_PULSES_PER_REV - 1U)
+                     / MOTOR_PULSES_PER_REV)) ? 1U : 0U;
+#else
+    return (((int64_t)now - previous <= MOTOR_STILL_PULSES) &&
+            ((int64_t)previous - now <= MOTOR_STILL_PULSES)) ? 1U : 0U;
+#endif
+}
+
+/* 两种停车都要求连续三组 35/32/36 静止。仅坐标停车传入 detail 并校验零点窗口。 */
+static uint8_t motor_confirm_still(int32_t base, uint8_t *detail)
+{
+    uint8_t still = 0U;
+    uint8_t extra_stops = 0U;
+    int32_t last = 0, last_feedback = 0;
+    int32_t pos, feedback;
+
+    for (;;) {
+        int16_t rpm = motor_read_speed_rpm(MOTOR_HOME_RX_TIMEOUT_MS);
+        pos = (rpm == 0) ? motor_read_input_pulses(MOTOR_HOME_RX_TIMEOUT_MS) : MOTOR_ERR_TIMEOUT;
+        if ((detail != NULL) && (pos != MOTOR_ERR_TIMEOUT) &&
+            (((int64_t)pos - base > LC_ZERO_TOL_PULSE) ||
+             ((int64_t)base - pos > LC_ZERO_TOL_PULSE))) {
+            if (motor_home_poll()) {
+                *detail = LC_RETURN_POS_DRIFT;
+                motor_home_fail_return(MOTOR_HOME_ERR_NOSTOP);
+            }
+            return 0U;
+        }
+        feedback = (pos != MOTOR_ERR_TIMEOUT) ? motor_read_position_raw(MOTOR_HOME_RX_TIMEOUT_MS)
+                                               : MOTOR_ERR_TIMEOUT;
+        if (!motor_home_poll()) {
+            return 0U;
+        }
+        if ((feedback == MOTOR_ERR_TIMEOUT) ||
+            ((still != 0U) && (((int64_t)pos - last > MOTOR_STILL_PULSES) ||
+                              ((int64_t)last - pos > MOTOR_STILL_PULSES) ||
+                              !motor_feedback_still(feedback, last_feedback)))) {
+            still = 0U;
+            if (detail != NULL) {
+                /* 保留最后一组失败原因，截止时间打断的查询不能覆盖它。 */
+                *detail = (rpm == INT16_MIN) ? LC_RETURN_SPEED_INVALID :
+                          (rpm != 0) ? LC_RETURN_SPEED_NONZERO : LC_RETURN_FEEDBACK_INVALID;
+            }
+            if (extra_stops < 3U) {
+                motor_stop();
+                extra_stops++;
+            }
+        } else {
+            last = pos;
+            last_feedback = feedback;
+            if (++still >= 3U) {
+                return 1U;
+            }
+        }
+        if (!motor_home_wait(15U)) {
+            return 0U;
+        }
+    }
+}
+
+/* 轮间坐标停车不清零。保持 SEEK 以便在等待、收帧和检查保护时随时抢停。
+ * 迟到触限必须重新走完整的触限收尾，不能沿用之前的静止样本。 */
+uint8_t motor_verify_return_stop(int32_t base, uint8_t *detail)
+{
+    uint8_t cause = LC_RETURN_FEEDBACK_INVALID;
+    uint8_t ok = 0U;
+    *detail = 0U;
+    if ((s_home_active != 0U) || (s_home_stage != MOTOR_HOME_STAGE_SEEK) ||
+        (s_stop_queued == 0U)) {
+        motor_home_fail_return(MOTOR_HOME_ERR_TX);
+        return 0U;
+    }
+    s_home_active = 1U;
+    s_return_confirm = 1U;
+    s_stop_start = SysTick_GetTick();
+    if (motor_home_wait(LC_RETURN_SETTLE_MS) && motor_confirm_still(base, &cause)) {
+        cause = 0U;  /* 已连续停稳，后续驱动检查超时不可沿用之前的瞬时异常。 */
+        if (motor_home_check_driver()) {
+            ok = motor_home_gap();
+        }
+    }
+    s_return_confirm = 0U;
+    s_home_active = 0U;
+    if (s_home_err != MOTOR_HOME_ERR_NONE) {
+        if (s_home_err == MOTOR_HOME_ERR_NOSTOP) {
+            *detail = cause;
+        }
+        return 0U;
+    }
+    if (s_home_limit != 0U) {
+        return motor_limit_finish();
+    }
+    return ok;
+}
+
+static void motor_home_finish(void)
+{
+    int32_t pos;
+    s_home_stage = MOTOR_HOME_STAGE_STOP;
+    s_stop_start = SysTick_GetTick();
+    if (!motor_confirm_still(0, NULL)) {
+        return;
+    }
+    s_home_stage = MOTOR_HOME_STAGE_LIMIT;
+    if (!motor_home_wait(15U)) {
+        return;
+    }
+    s_home_stage = MOTOR_HOME_STAGE_VERIFY;
+    if (!motor_home_check_driver() || !motor_home_gap()) {
+        return;
+    }
+    s_home_stage = MOTOR_HOME_STAGE_ZERO;
+    motor_zero_pos();
+    if (!motor_home_wait(50U)) {
+        return;
+    }
+    pos = motor_read_input_pulses(MOTOR_RX_TIMEOUT_MS);
+    if ((pos < -MOTOR_HOME_ZERO_TOL_PULSE) || (pos > MOTOR_HOME_ZERO_TOL_PULSE)) {
+        motor_home_fail_return(MOTOR_HOME_ERR_POS);
+    }
+    (void)motor_home_wait(0U);
+}
+
+static void motor_home_seek(uint16_t rpm, uint32_t timeout_ms)
+{
+    uint32_t t0, t_fault, t_chk, t_move;
+    int32_t start_pos;
+
+    if (!motor_home_wait(0U) || !motor_home_check_driver()) {
+        return;
+    }
+    start_pos = motor_read_input_pulses(MOTOR_HOME_RX_TIMEOUT_MS);
+    if (!motor_home_poll()) {
+        return;
+    }
+    if (start_pos == MOTOR_ERR_TIMEOUT) {
+        motor_home_fail_return(MOTOR_HOME_ERR_POS);
+        return;
+    }
+    if (!motor_home_gap()) {           /* 读位置之后、发 F6 之前复查限位和停止 */
+        return;
+    }
+    s_home_stage = MOTOR_HOME_STAGE_SEEK;
+    motor_speed(1, rpm, MOTOR_LIMIT_ACC);
+    t0 = SysTick_GetTick();
+    t_fault = t_chk = t_move = t0;
+
+    while (motor_home_wait(1U)) {
+        uint32_t now = SysTick_GetTick();
+        if ((now - t0) >= timeout_ms) {
+            motor_home_fail_return(MOTOR_HOME_ERR_TIMEOUT);
+            return;
+        }
+        if ((now - t_fault) >= 1000U) {
+            t_fault = now;
+            if (!motor_home_check_driver()) {
+                return;
+            }
+        }
+        if ((now - t_chk) >= 100U) {
+            int32_t pos = motor_read_input_pulses(MOTOR_HOME_RX_TIMEOUT_MS);
+            t_chk = now;
+            if (!motor_home_poll()) {
+                return;
+            }
+            if (pos == MOTOR_ERR_TIMEOUT) {
+                motor_home_fail_return(MOTOR_HOME_ERR_POS);
+                return;
+            }
+            if (((int64_t)pos - start_pos > MOTOR_NO_MOVE_TOL_PULSE) ||
+                ((int64_t)start_pos - pos > MOTOR_NO_MOVE_TOL_PULSE)) {
+                start_pos = pos;
+                t_move = now;
+            } else if ((now - t_move) >= MOTOR_NO_MOVE_MS) {
+                motor_home_fail_return(MOTOR_HOME_ERR_NOMOVE);
+                return;
+            }
+        }
+    }
+}
+
+/* rpm=0 表示位置回程已经触限且由调用方立即发过 FE。 */
+static uint8_t motor_limit_home_run(uint16_t rpm, uint32_t timeout_ms)
+{
+    if (s_home_active != 0U) {
+        return 0U;
+    }
+    s_home_active = 1U;
+    motor_home_reset(MOTOR_HOME_STAGE_PRECHECK);
+    if (rpm == 0U) {
+        s_home_limit = 1U;
+        s_limit_held = 1U;
+        s_home_stage = MOTOR_HOME_STAGE_STOP;
+        if (s_stop_queued == 0U) {
+            motor_home_fail_return(MOTOR_HOME_ERR_TX);
+        }
+    } else {
+        motor_home_seek(rpm, timeout_ms);
+    }
+    if ((s_home_err == MOTOR_HOME_ERR_NONE) && (s_home_limit != 0U)) {
+        motor_home_finish();
+    }
+    if (s_home_err != MOTOR_HOME_ERR_NONE) {
+        uint32_t t0 = SysTick_GetTick();
+        motor_stop();
+        /* 失败路径也要给 FE 发完的机会。队列满时只补停，不再发运动命令。 */
+        while ((SysTick_GetTick() - t0) < MOTOR_HOME_TX_TIMEOUT_MS) {
+            if ((s_stop_queued != 0U) && (uart_tx_empty(MOTOR_UART_IDX) != 0U)) {
+                break;
+            }
+            motor_home_service();
+            DDL_DelayMS(1U);
+            if (s_stop_queued == 0U) {
+                motor_stop();
+            }
+        }
+        t0 = SysTick_GetTick();
+        while ((SysTick_GetTick() - t0) < MOTOR_HOME_FRAME_GAP_MS) {
+            motor_home_service();
+            DDL_DelayMS(1U);
+        }
+    }
+    s_home_active = 0U;
+    return (s_home_err == MOTOR_HOME_ERR_NONE) ? 1U : 0U;
+}
+
+uint8_t motor_limit_finish(void)
+{
+    return motor_limit_home_run(0U, 0U);
 }
 
 uint8_t motor_limit_home(void)
@@ -487,46 +610,119 @@ uint8_t motor_limit_home(void)
     return motor_limit_home_run(MOTOR_LIMIT_SPEED, MOTOR_LIMIT_TIMEOUT_MS);
 }
 
-/* 开机 / 零点不可靠或完全丢失时的 10RPM 慢速回零 */
 uint8_t motor_limit_home_slow(void)
 {
     return motor_limit_home_run(MOTOR_SLOW_HOME_RPM, MOTOR_SLOW_HOME_TIMEOUT_MS);
 }
 
-
-/* 限位任务: 主循环每轮调用, 触发边沿只停一次 */
-static uint8_t s_limit_last = 1U;    /* 上次电平: 1=未触发(高) 0=触发(低) */
-
-void motor_limit_task(void)
+/* 仅由工位业务在已核验的正向 FD 入队后调用。回零/回程不经过此分支。 */
+void motor_limit_begin_departure(uint8_t slot)
 {
-    uint8_t tmp1, tmp2, cur;
+    s_limit_held = 1U;
+    s_depart_start = SysTick_GetTick();
+    s_release_start = UINT16_MAX;
+    s_depart_misses = 0U;
+    s_departure = (motor_departure_t){
+        .slot = slot, .status = MOTOR_DEPART_ACTIVE,
+        .first_ms = UINT16_MAX, .stable_ms = UINT16_MAX, .delta = MOTOR_ERR_TIMEOUT
+    };
+}
 
-    tmp1 = (GPIO_ReadInputPins(MOTOR_LIMIT_PORT, MOTOR_LIMIT_PIN) == PIN_RESET)
-           ? 0U : 1U;
-    if (tmp1 == s_limit_last) {
-        return;                        /* 状态没变: 什么都不做 */
-    }
+const motor_departure_t *motor_limit_last_departure(void) { return &s_departure; }
+uint8_t motor_limit_departing(void) { return s_departure.status == MOTOR_DEPART_ACTIVE; }
+uint8_t motor_limit_bounced(void) { return s_departure.bounced; }
 
-    DDL_DelayMS(10);                   /* 消抖 */
-    tmp2 = (GPIO_ReadInputPins(MOTOR_LIMIT_PORT, MOTOR_LIMIT_PIN) == PIN_RESET)
-           ? 0U : 1U;
-    if (tmp1 != tmp2) {
+static void motor_departure_fail(uint8_t reason, uint8_t hit)
+{
+    s_departure.status = reason;
+    motor_stop();
+    s_limit_hit = MOTOR_LIMIT_NOT_RELEASED;
+    s_limit_held = hit;
+}
+
+/* 在收完 32 后、复查 PB4 前记录。即使读取期间已到消抖时刻也要检查反向异常。 */
+void motor_limit_note_position(int32_t start, int32_t position)
+{
+    int64_t delta;
+    if (!motor_limit_departing()) {
         return;
     }
-    cur = tmp2;
-
-    if (cur == 0U) {
-        motor_stop();
-        DDL_DelayMS(20);
-        motor_clear_alarm();              /* 解除堵转保护 */
-        DDL_DelayMS(20);
-        motor_enable(1);                  /* 0x0E 之后驱动可能失能, 必须重新使能 */
-        DDL_DelayMS(20);
-        /* 这里不再 motor_zero_pos(): 运行中清零会把 0x32 坐标系整体挪走,
-         * 后续所有绝对目标都会算错(表现为"走到一半停住/超时")。 */
+    if (position == MOTOR_ERR_TIMEOUT) {
+        if (++s_depart_misses >= 2U) {
+            motor_departure_fail(MOTOR_DEPART_NO_POSITION, motor_limit_active());
+        }
+        return;
     }
+    s_depart_misses = 0U;
+    delta = (int64_t)position - start;
+    s_departure.delta = ((delta > INT32_MAX) || (delta <= INT32_MIN))
+                        ? MOTOR_ERR_TIMEOUT : (int32_t)delta;
+    if (delta < -MOTOR_LIMIT_REVERSE_PULSE) {
+        motor_departure_fail(MOTOR_DEPART_REVERSE, motor_limit_active());
+    } else if (delta > INT32_MAX) {
+        motor_departure_fail(MOTOR_DEPART_DISTANCE, motor_limit_active());
+    }
+    /* 正向阈值与反跳使用紧接着的 motor_limit_task 中同一次 PB4 采样。 */
+}
 
-    s_limit_last = cur;
+/* 300ms 限制的是连续高电平的起点。到期时只允许完成已经开始的 10ms 消抖，
+ * 不能靠反跳反复延长窗口。离开后任何新的低沿仍立即停车。 */
+void motor_limit_task(void)
+{
+    uint8_t hit = motor_limit_active();
+    if (motor_limit_departing()) {
+        uint32_t elapsed = SysTick_GetTick() - s_depart_start;
+        if (hit != 0U) {
+            uint8_t rehit = (s_release_start != UINT16_MAX) &&
+                            ((elapsed - s_release_start) >= MOTOR_LIMIT_RELEASE_MS);
+            if (s_release_start != UINT16_MAX) {
+                s_departure.bounced = 1U;
+                s_release_start = UINT16_MAX;
+            }
+            /* 即使 32 采样当时 PB4 为高，消抖中重新闭合也要立即复核距离。 */
+            if (s_departure.delta > MOTOR_LIMIT_DEPART_PULSE) {
+                motor_departure_fail(MOTOR_DEPART_DISTANCE, hit);
+            } else if (elapsed >= MOTOR_LIMIT_DEPART_MAX_MS) {
+                motor_departure_fail(MOTOR_DEPART_TIMEOUT, hit);
+            } else if (rehit) {
+                /* 收帧可能跨过消抖截止点。再次采到低时保守停车，不重开窗口。 */
+                motor_stop();
+                s_limit_hit = MOTOR_LIMIT_HIT;
+                s_limit_held = hit;
+            }
+            return;
+        }
+        if ((elapsed > MOTOR_LIMIT_DEPART_MAX_MS + MOTOR_LIMIT_RELEASE_MS) ||
+            ((s_release_start == UINT16_MAX) && (elapsed > MOTOR_LIMIT_DEPART_MAX_MS))) {
+            motor_departure_fail(MOTOR_DEPART_TIMEOUT, hit);
+            return;
+        }
+        if (s_release_start == UINT16_MAX) {
+            s_release_start = (uint16_t)elapsed;
+            if (s_departure.first_ms == UINT16_MAX) {
+                s_departure.first_ms = s_release_start;
+            }
+        } else if ((elapsed - s_release_start) >= MOTOR_LIMIT_RELEASE_MS) {
+            s_departure.stable_ms = (uint16_t)elapsed;
+            s_departure.status = MOTOR_DEPART_RELEASED;
+            s_limit_held = 0U;
+        }
+        return;
+    }
+    if ((hit != 0U) && (s_limit_held == 0U)) {
+        motor_stop();
+        if (s_limit_hit == 0U) {
+            s_limit_hit = MOTOR_LIMIT_HIT;
+        }
+    }
+    s_limit_held = hit;
+}
+
+uint8_t motor_limit_take_hit(void)
+{
+    uint8_t hit = s_limit_hit;
+    s_limit_hit = 0U;
+    return hit;
 }
 
 int32_t motor_mm_to_pulse(uint32_t mm)
@@ -569,9 +765,13 @@ static uint8_t motor_reply_len(uint8_t code)
 }
 
 static uint8_t s_motor_reading = 0U;    /* 1=正在等应答, 阻止 rx_task 抢字节 */
+static uint8_t s_actBuf[MOTOR_RX_FRAME_MAX];
+static uint8_t motor_active_func_ok(uint8_t fn);
+static void motor_record_reply(uint8_t fn, uint8_t st);
 
 void motor_flush_rx(void)
 {
+    s_actLen = 0U;
     while (uart_recv_byte(MOTOR_UART_IDX) >= 0) {
     }
 }
@@ -584,15 +784,36 @@ uint16_t motor_rx_available(void)
 
 static uint8_t motor_read_frame(uint8_t code, uint8_t *buf, uint8_t len, uint32_t timeout_ms)
 {
+    uint32_t t0     = SysTick_GetTick();
     uint32_t idle   = 0U;
+    uint8_t bounded = ((s_home_active != 0U) || (timeout_ms <= MOTOR_HOME_RX_TIMEOUT_MS));
     uint32_t budget = ((uint32_t)len * 4U) + 32U;   /* 硬预算: len=8 时最多处理 64 字节 */
     uint8_t  n = 0U;
     uint8_t  i;
     int16_t  c;
 
+    /* FD 应答可能跨过 32 查询开始的时刻。只接续它的前缀，不能沿用旧坐标。 */
+    if ((s_actLen > 0U) && (s_actLen < 4U) &&
+        ((s_actLen == 1U) || (s_actBuf[1] == 0xFDU))) {
+        for (n = 0U; n < s_actLen; n++) {
+            buf[n] = s_actBuf[n];
+        }
+    }
+    s_actLen = 0U;
     while (budget != 0U) {
+        if ((s_home_active != 0U) && !motor_home_poll()) {
+            return 0U;
+        }
+        if ((bounded != 0U) && ((SysTick_GetTick() - t0) >= timeout_ms)) {
+            return 0U;                      /* 快慢回程查询都使用整帧时限 */
+        }
         c = uart_recv_byte(MOTOR_UART_IDX);
         if (c < 0) {
+            if (bounded != 0U) {
+                /* 5ms 窗口用短轮询，避免一个忙等毫秒跨过整帧截止时间。 */
+                DDL_DelayUS(100U);
+                continue;
+            }
             if (++idle > timeout_ms) {      /* 字节间断太久: 认为没有应答 */
                 return 0U;
             }
@@ -612,6 +833,13 @@ static uint8_t motor_read_frame(uint8_t code, uint8_t *buf, uint8_t len, uint32_
             n = (uint8_t)(len - 1U);
         }
         buf[n++] = (uint8_t)c;
+        if ((n == 4U) && (buf[0] == s_motor_addr) && (buf[3] == s_motor_chk) &&
+            motor_active_func_ok(buf[1])) {
+            /* 仅处理查询帧之前的完整主动帧，不能在位置数据中搜索 FD。 */
+            motor_record_reply(buf[1], buf[2]);
+            n = 0U;
+            continue;
+        }
         if (n < len) {
             continue;
         }
@@ -637,21 +865,34 @@ static uint8_t motor_query(uint8_t code, uint8_t *buf, uint32_t timeout_ms)
     uint8_t len = motor_reply_len(code);
     uint8_t retry = 0U;
 
+    if ((s_home_servicing != 0U) || (s_motor_reading != 0U)) {
+        return 0U;
+    }
+    if ((s_home_active != 0U) && !motor_home_gap()) {
+        return 0U;
+    }
     if (len > MOTOR_RX_FRAME_MAX) {
         len = MOTOR_RX_FRAME_MAX;
     }
 
     for (retry = 0U; retry < 2U; retry++) {
+        if ((s_home_active == 0U) && (code == 0x32U) && (timeout_ms <= MOTOR_HOME_RX_TIMEOUT_MS)) {
+            motor_rx_task();                /* 先接收已到的 FD 应答，旧查询回复一律丢弃 */
+        } else {
+            motor_flush_rx();
+        }
         s_motor_reading = 1U;
-        motor_flush_rx();                   /* 清残留, 保证从帧头开始收 */
         motor_tx(s_motor_addr, code, NULL, 0U);
-        if (motor_read_frame(code, buf, len, timeout_ms) != 0U) {
+        if ((s_last_tx_ok != 0U) && (motor_read_frame(code, buf, len, timeout_ms) != 0U)) {
             s_motor_reading = 0U;
             s_rxFailCnt    = 0U;
             return len;                     /* 收到, 正常返回 */
         }
         s_motor_reading = 0U;
 
+        if ((s_home_active != 0U) || (timeout_ms <= MOTOR_HOME_RX_TIMEOUT_MS)) {
+            return 0U;                      /* 回零时不重置串口，避免截断刚发的 FE */
+        }
         if (++s_rxFailCnt < MOTOR_RX_FAIL_REINIT) {
             return 0U;                      /* 偶发失败: 交给上层重试 */
         }
@@ -670,6 +911,9 @@ static int32_t motor_parse_sign_u32(const uint8_t *b)
     uint32_t v = ((uint32_t)b[3] << 24) | ((uint32_t)b[4] << 16) |
                  ((uint32_t)b[5] << 8)  |  (uint32_t)b[6];
 
+    if ((b[2] > 1U) || (v > INT32_MAX)) {
+        return MOTOR_ERR_TIMEOUT;           /* 非法符号或超出有符号坐标范围 */
+    }
     return (b[2] != 0U) ? -(int32_t)v : (int32_t)v;
 }
 
@@ -717,6 +961,7 @@ int16_t motor_read_speed_rpm(uint32_t timeout_ms)
 
     if (motor_query(0x35U, b, timeout_ms) == 0U) { return INT16_MIN; }
     v = (uint16_t)(((uint16_t)b[3] << 8) | (uint16_t)b[4]);
+    if ((b[2] > 1U) || (v > INT16_MAX)) { return INT16_MIN; }
     return (int16_t)((b[2] != 0U) ? -(int16_t)v : (int16_t)v);
 }
 
@@ -749,7 +994,7 @@ uint8_t motor_read_home_status(uint32_t timeout_ms)
 
 /* 读驱动自身保护状态: 0x3A(电机状态) + 0x3B(回零状态) -> MOTOR_FLT_xxx
  * 驱动触发堵转/过流/过热会切输出(松轴)并锁存, 这期间运动指令被丢弃、0x0A 可能无效。
- * 任一状态读取失败返回 MOTOR_FLT_READ, 上层不能把"读不到"当成正常。
+ * 任一状态读取失败置 MOTOR_FLT_READ，同时保留另一帧中已经确认的保护位。
  */
 static uint16_t motor_read_faults_to(uint32_t timeout_ms, uint8_t tries)
 {
@@ -764,35 +1009,49 @@ static uint16_t motor_read_faults_to(uint32_t timeout_ms, uint8_t tries)
             break;
         }
     }
+    if (st == 0xFFU) {
+        f |= MOTOR_FLT_READ;
+    } else {
+        if ((st & (MOTOR_ST_CGP_TF | MOTOR_ST_CGI_TF)) != 0U) {
+            f |= MOTOR_FLT_STALL;
+        }
+        if ((st & MOTOR_ST_OAC_TF) != 0U) {
+            f |= MOTOR_FLT_PWR_LOST;       /* 该位可能是历史掉电 */
+        }
+        if ((st & MOTOR_ST_ENS_TF) == 0U) {
+            f |= MOTOR_FLT_DISABLED;
+        }
+    }
+    if ((s_home_active != 0U) && (s_home_servicing == 0U) &&
+        (s_home_stage == MOTOR_HOME_STAGE_SEEK) && (s_home_limit == 0U) &&
+        (s_home_err == MOTOR_HOME_ERR_NONE) && ((f & MOTOR_FLT_FAIL_MASK) != 0U)) {
+        s_home_faults = f;
+        motor_stop();                     /* 3A 已报故障，不能等 3B 超时才停 */
+    }
     for (i = 0U; i < tries; i++) {
         home = motor_read_home_status(timeout_ms);
         if (home != 0xFFU) {
             break;
         }
     }
-    if ((st == 0xFFU) || (home == 0xFFU)) {
-        return MOTOR_FLT_READ;
+    if ((s_home_active != 0U) && (s_home_servicing == 0U)) {
+        s_home_status = st;
+        s_home_org = home;
     }
-
-    if ((st & (MOTOR_ST_CGP_TF | MOTOR_ST_CGI_TF)) != 0U) {
-        f |= MOTOR_FLT_STALL;
-    }
-    if ((st & MOTOR_ST_OAC_TF) != 0U) {
-        f |= MOTOR_FLT_PWR_LOST;           /* 仅上报: 该位来源可能是历史掉电 */
-    }
-    if ((st & MOTOR_ST_ENS_TF) == 0U) {
-        f |= MOTOR_FLT_DISABLED;           /* 驱动已松轴 */
-    }
-    if ((home & MOTOR_ORG_OCP_TF) != 0U) {
-        f |= MOTOR_FLT_OVERCURR;
-    }
-    if ((home & MOTOR_ORG_OTP_TF) != 0U) {
-        f |= MOTOR_FLT_OVERTEMP;
+    if (home == 0xFFU) {
+        f |= MOTOR_FLT_READ;
+    } else {
+        if ((home & MOTOR_ORG_OCP_TF) != 0U) {
+            f |= MOTOR_FLT_OVERCURR;
+        }
+        if ((home & MOTOR_ORG_OTP_TF) != 0U) {
+            f |= MOTOR_FLT_OVERTEMP;
+        }
     }
     return f;
 }
 
-/* 完整超时/重试版本: 用于回零前后和失败判定 */
+/* 非回零场景使用完整超时和重试。 */
 uint16_t motor_read_faults(void)
 {
     return motor_read_faults_to(MOTOR_RX_TIMEOUT_MS, 3U);
@@ -891,33 +1150,72 @@ volatile uint16_t g_motor_done_cnt   = 0U;
 volatile uint32_t g_motor_err_cnt    = 0U;
 volatile uint8_t  g_motor_last_reply = 0U;
 
+/* 主动/应答 4 字节帧的功能码白名单(只含本固件会下发的命令, 防止查询应答残留误判) */
+static uint8_t motor_active_func_ok(uint8_t fn)
+{
+    switch (fn) {
+        case 0x06U: case 0x08U: case 0x0AU: case 0x0EU: case 0x0FU:
+        case 0x93U: case 0x9AU: case 0x9CU:
+        case 0xF1U: case 0xF3U: case 0xF6U: case 0xFBU: case 0xFCU:
+        case 0xFDU: case 0xFEU:
+            return 1U;
+        default:
+            return 0U;
+    }
+}
+
+static void motor_record_reply(uint8_t fn, uint8_t st)
+{
+    /* 其他命令的 ACK 和后续 9F 都不能冲掉本次 FD 的首次拒令。 */
+    if ((fn == 0xFDU) && (s_fd_reply != 0xE2U) && (s_fd_reply != 0xEEU) &&
+        ((st == 0x02U) || (st == 0x9FU) || (st == 0xE2U) || (st == 0xEEU))) {
+        s_fd_reply = st;
+    }
+    if (st == 0x9FU) {
+        if ((fn == 0xFBU) || (fn == 0xFDU) || (fn == 0x9AU)) {
+            g_motor_last_reply = st;
+            g_motor_done_cnt++;
+        }
+    } else if ((st == 0x02U) || ((st == 0x12U) && (fn == 0x9AU)) ||
+               (st == 0xE2U) || (st == 0xEEU)) {
+        g_motor_last_reply = st;
+        if ((st == 0xE2U) || (st == 0xEEU)) {
+            g_motor_err_cnt++;
+        }
+    }
+}
+
 void motor_rx_task(void)
 {
-    uint8_t b[4];
-
-    if ((s_motor_reading != 0U) || (motor_rx_available() < 4U)) {
-        return;
-    }
-    b[0] = (uint8_t)uart_recv_byte(MOTOR_UART_IDX);
-    b[1] = (uint8_t)uart_recv_byte(MOTOR_UART_IDX);
-    b[2] = (uint8_t)uart_recv_byte(MOTOR_UART_IDX);
-    b[3] = (uint8_t)uart_recv_byte(MOTOR_UART_IDX);
-    if ((b[0] != s_motor_addr) || (b[3] != s_motor_chk)) {
-        return;                                  /* 帧对不上, 丢弃 */
-    }
-
-    /* 返回码白名单: 防止 8 字节读取应答的残留被误判成主动帧。
-     * 注意返回码在 b[1](帧格式: addr code status chk), 原来查 b[2] 是错的,
-     * 导致 9F 到位帧永远认不出来。
-     */
-    if ((b[1] != 0x02U) && (b[1] != 0x12U) && (b[1] != 0x9FU) &&
-        (b[1] != 0xE2U) && (b[1] != 0xEEU)) {
-        return;
-    }
-    g_motor_last_reply = b[1];
-    if (b[1] == 0x9FU) {                         /* 到位 / 回零完成 */
-        g_motor_done_cnt++;
-    } else if ((b[1] == 0xE2U) || (b[1] == 0xEEU)) {
-        g_motor_err_cnt++;                       /* 参数错 / 格式错 / 保护触发 */
+    while ((s_motor_reading == 0U) && (motor_rx_available() > 0U)) {
+        int16_t c = uart_recv_byte(MOTOR_UART_IDX);
+        if (c < 0) {
+            break;
+        }
+        s_actBuf[s_actLen++] = (uint8_t)c;
+        while (s_actLen != 0U) {
+            uint8_t drop = 1U;
+            uint8_t i;
+            if (s_actBuf[0] == s_motor_addr) {
+                if (s_actLen < 2U) {
+                    break;
+                }
+                /* 整帧丢弃迟到的查询应答，避免坐标字节恰好拼出 01 FD E2 6B。 */
+                uint8_t len = motor_reply_len(s_actBuf[1]);
+                if (s_actLen < len) {
+                    break;
+                }
+                if (s_actBuf[len - 1U] == s_motor_chk) {
+                    if (motor_active_func_ok(s_actBuf[1])) {
+                        motor_record_reply(s_actBuf[1], s_actBuf[2]);
+                    }
+                    drop = len;
+                }
+            }
+            s_actLen -= drop;
+            for (i = 0U; i < s_actLen; i++) {
+                s_actBuf[i] = s_actBuf[i + drop];
+            }
+        }
     }
 }

@@ -19,6 +19,16 @@ typedef enum {
     UART_IDX_MAX
 } uart_idx_t;
 
+/* USART1 累计诊断值，串口重初始化时保留。 */
+typedef struct {
+    uint32_t tx_fail;         /* 整帧入队失败 */
+    uint32_t rx_overrun;      /* 硬件接收溢出 ORE */
+    uint32_t rx_frame;        /* 帧格式错误 FE */
+    uint32_t rx_parity;       /* 奇偶校验错误 PE */
+    uint32_t rx_overflow;     /* 软件接收队列满 */
+    uint32_t tx_reset_busy;   /* 仍在发送，拒绝重置 */
+} uart_stats_t;
+
 typedef struct {
     volatile char     dat[UART_BUF_TX_MAX];
     volatile uint32_t head;
@@ -59,9 +69,13 @@ void uart_init(uart_t *u);
 /* ---- 应用层便捷接口 ---- */
 void     uart_send_str(uart_idx_t idx, const char *str);
 void     uart_send_data(uart_idx_t idx, const uint8_t *data, uint16_t len);
+/* 非阻塞，1=整帧已入队，0=未写入任何字节。单帧最长 UART_BUF_TX_MAX-1 字节。 */
+uint8_t  uart_try_send_data(uart_idx_t idx, const uint8_t *data, uint16_t len);
 int16_t  uart_recv_byte(uart_idx_t idx);                        /* 空缓冲返回 -1  */
 uint16_t uart_recv(uart_idx_t idx, uint8_t *dst, uint16_t len); /* 取最多 len 字节 */
 void     uart_driver_init(void);
-uint16_t uart_rx_count(uart_idx_t idx); 
+uint16_t uart_rx_count(uart_idx_t idx);
+uint8_t  uart_tx_empty(uart_idx_t idx);       /* 1=软件队列空且硬件发送完成(TC) */
+void     uart_get_stats(uart_idx_t idx, uart_stats_t *out);
 
 #endif 

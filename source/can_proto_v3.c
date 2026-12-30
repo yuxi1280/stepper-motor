@@ -23,6 +23,9 @@ static uint8_t s_rxSeq;
 static uint8_t s_rxExpect;
 static uint8_t s_rxGot;
 static uint8_t s_rxActive;
+static uint32_t s_rxId;                  /* 当前重组消息绑定的完整 CAN ID */
+static uint32_t s_rxLastMs;              /* 上一帧处理时刻(帧间超时) */
+#define CANP_RX_TIMEOUT_MS      (1000U)
 
 static uint8_t v3_next_seq(void)
 {
@@ -93,7 +96,11 @@ static uint8_t v3_map_cmd(uint8_t wire)
     }
 }
 
-/* 喂一帧原始数据: 多帧重组后回调语义消息 */
+/* 喂一帧原始数据: 多帧重组后回调语义消息
+ * 校验每帧数据长度与 MORE 位是否与首帧 LEN 推算一致:
+ * 丢帧/重复帧(例如丢了末帧后又重发首帧)时会把当前重组作废并从新首帧重来,
+ * 避免把错位数据拼成完整消息派发。
+ */
 static void v3_feed(uint32_t u32Id, const uint8_t *data, uint8_t dlc,
                     can_on_msg_fn_t on_msg)
 {
@@ -102,6 +109,10 @@ static void v3_feed(uint32_t u32Id, const uint8_t *data, uint8_t dlc,
     uint8_t len;
     uint8_t n;
     uint8_t more;
+    uint8_t remain;
+    uint8_t needN;
+    uint8_t needMore;
+    uint8_t copyN;
 
     if ((v3_id_is_mine(u32Id) == 0U) || (dlc < CANP_HDR_SIZE)) {
         return;
@@ -121,38 +132,56 @@ static void v3_feed(uint32_t u32Id, const uint8_t *data, uint8_t dlc,
         n = CANP_FRAME_DATA;
     }
 
-    /* 不是同一条消息的续帧 -> 重新开始重组(丢帧保护) */
-    if ((s_rxActive == 0U) || (cmd != s_rxCmd) || (seq != s_rxSeq)) {
+    /* 半包超时: 长时间没有后续帧就丢弃, 避免旧半包和新消息拼接 */
+    if ((s_rxActive != 0U) &&
+        ((can_link_last_rx_ms() - s_rxLastMs) > CANP_RX_TIMEOUT_MS)) {
+        s_rxActive = 0U;
+    }
+
+    /* 同一条消息的续帧必须: 完整 CAN ID/CMD/SEQ/LEN 都一致, 且本帧长度/MORE 与首帧推算一致
+     * (允许 DLC 补齐的多余字节, 只取 needN 个有效数据) */
+    if ((s_rxActive != 0U) && (u32Id == s_rxId) && (cmd == s_rxCmd) &&
+        (seq == s_rxSeq) && (len == s_rxExpect)) {
+        remain   = (uint8_t)(s_rxExpect - s_rxGot);
+        needN    = (remain > CANP_FRAME_DATA) ? CANP_FRAME_DATA : remain;
+        needMore = (remain > needN) ? CANP_SEQ_MORE : 0U;
+        if ((n < needN) || (more != needMore)) {
+            s_rxActive = 0U;               /* 不是合法续帧(重复首帧等): 作废重来 */
+        }
+    } else {
+        s_rxActive = 0U;
+    }
+
+    if (s_rxActive == 0U) {
+        /* 新消息首帧: 至少携带 min(5, LEN) 字节, 且 MORE 与剩余长度一致 */
+        needN    = (len > CANP_FRAME_DATA) ? CANP_FRAME_DATA : len;
+        needMore = (len > needN) ? CANP_SEQ_MORE : 0U;
+        if ((n < needN) || (more != needMore)) {
+            return;                        /* 畸形帧/残帧: 丢弃 */
+        }
         s_rxActive = 1U;
         s_rxCmd    = cmd;
         s_rxSeq    = seq;
         s_rxExpect = len;
         s_rxGot    = 0U;
+        s_rxId     = u32Id;
     }
+    s_rxLastMs = can_link_last_rx_ms();
+    copyN = needN;
 
-    /* 以 LEN 为准, 不越界也不多收 */
-    if (s_rxGot < s_rxExpect) {
-        uint8_t remain = (uint8_t)(s_rxExpect - s_rxGot);
-        if (n > remain) {
-            n = remain;
-        }
-    } else {
-        n = 0U;
-    }
-
-    if (((uint16_t)s_rxGot + (uint16_t)n) > CANP_MSG_MAX) {
+    if (((uint16_t)s_rxGot + (uint16_t)copyN) > s_rxExpect) {
         s_rxActive = 0U;
         return;
     }
-    if (n != 0U) {
-        memcpy(&s_rxMsg[s_rxGot], &data[CANP_HDR_SIZE], n);
-        s_rxGot = (uint8_t)(s_rxGot + n);
+    if (copyN != 0U) {
+        memcpy(&s_rxMsg[s_rxGot], &data[CANP_HDR_SIZE], copyN);
+        s_rxGot = (uint8_t)(s_rxGot + copyN);
     }
 
     if (more == 0U) {
         uint8_t semantic;
         s_rxActive = 0U;
-        if (s_rxGot >= s_rxExpect) {
+        if (s_rxGot == s_rxExpect) {
             semantic = v3_map_cmd(s_rxCmd);
             if ((semantic != CAN_CMD_NONE) && (on_msg != NULL)) {
                 can_msg_t m;
@@ -310,6 +339,10 @@ static void v3_reset(void)
     s_rxActive = 0U;
     s_rxGot    = 0U;
     s_rxExpect = 0U;
+    s_rxCmd    = 0U;
+    s_rxSeq    = 0U;
+    s_rxId     = 0U;
+    s_rxLastMs = 0U;
 }
 
 const can_proto_ops_t can_proto_v3 = {

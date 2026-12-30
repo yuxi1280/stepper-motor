@@ -6,6 +6,7 @@
 /* ================= 类型 ================= */
 typedef struct {
     int32_t s[LC_SAMPLE_MAX];
+    uint8_t pass[LC_SAMPLE_MAX];    /* 每个样本所属轮次, 同轮重复不重复计数 */
     uint8_t n;
 } lc_slot_t;
 
@@ -212,305 +213,275 @@ static void lc_slot_add(int32_t pulse, uint8_t pass)
         s_slots[best].n = 0U;
     }
 
-    if (s_slots[best].n < LC_SAMPLE_MAX) {
-        s_slots[best].s[s_slots[best].n++] = pulse;
-    } else {
-        for (i = 1U; i < LC_SAMPLE_MAX; i++) {
-            s_slots[best].s[i - 1U] = s_slots[best].s[i];
+    /* 同一轮次同一个凸点最多贡献一个样本 */
+    for (i = 0U; i < s_slots[best].n; i++) {
+        if (s_slots[best].pass[i] == pass) {
+            return;
         }
-        s_slots[best].s[LC_SAMPLE_MAX - 1U] = pulse;
     }
 
-    (void)pass;             /* 采样明细不再上传, 设备本地汇总 */
+    if (s_slots[best].n < LC_SAMPLE_MAX) {
+        s_slots[best].s[s_slots[best].n]    = pulse;
+        s_slots[best].pass[s_slots[best].n] = pass;
+        s_slots[best].n++;
+    } else {
+        for (i = 1U; i < LC_SAMPLE_MAX; i++) {
+            s_slots[best].s[i - 1U]    = s_slots[best].s[i];
+            s_slots[best].pass[i - 1U] = s_slots[best].pass[i];
+        }
+        s_slots[best].s[LC_SAMPLE_MAX - 1U]    = pulse;
+        s_slots[best].pass[LC_SAMPLE_MAX - 1U] = pass;
+    }
 }
 
 /* ================= 运动 ================= */
-static void lc_move_forward(int32_t pulse)
+/* 等上一条位置查询与 FD 之间的帧间隔，发车前再处理一次待收的停止请求。 */
+static uint8_t lc_move_ready(void)
 {
-    if (pulse <= 0) {
-        return;
-    }
-    if (pulse > LC_TARGET_PULSE) {
-        pulse = LC_TARGET_PULSE;
-    }
-    motor_move(0, (uint32_t)pulse, LC_SCAN_RPM, LC_SCAN_ACC, MOTOR_MODE_REL_CUR, 0U);
-}
-
-/* 限位开关是否触发(低电平=触发) */
-static uint8_t lc_limit_active(void)
-{
-    return (GPIO_ReadInputPins(MOTOR_LIMIT_PORT, MOTOR_LIMIT_PIN) == PIN_RESET) ? 1U : 0U;
-}
-
-/* 位置到位后先停车并等驱动稳定: 否则下一段扫描 FD 可能在驱动还在收尾时被丢弃 */
-static void lc_stop_settle(void)
-{
-    motor_stop();
-    DDL_DelayMS(150U);
-}
-
-/* 等驱动完成上一段运动(ENS=1 且 PRF=1), 最多 timeout_ms */
-static void lc_wait_driver_ready(uint32_t timeout_ms)
-{
-    uint32_t t = 0U;
-    uint8_t  st;
-
-    while (t < timeout_ms) {
-        st = motor_read_status(LC_POS_TIMEOUT_MS);
-        if ((st != 0xFFU) && ((st & MOTOR_ST_ENS_TF) != 0U) && ((st & MOTOR_ST_PRF_TF) != 0U)) {
-            return;
-        }
-        DDL_DelayMS(20U);
-        t += 20U;
-    }
-}
-
-/* 回 0 位: 相对退回 s_base_pulse, 并以"撞到限位开关"作为最终的到 0 判据 */
-static uint8_t lc_return_zero(void)
-{
-    int32_t  cur, delta;
-    int32_t  start_pos = 0;
-    uint32_t t = 0U;
-    uint32_t no_move_t = 0U;
-    uint8_t  fail_cnt = 0U;
-    uint8_t  no_move_valid = 0U;
-
-    can_report_event(CAN_EV_RETURN0, 0U, 0U);
-    motor_clear_alarm();
-    DDL_DelayMS(20U);
-    motor_enable(1);
-    DDL_DelayMS(50U);
-
-    motor_flush_rx();                      /* 丢掉上一轮 motor_stop 的残留应答 */
-    DDL_DelayMS(50U);
-
-    if (lc_read_pulse(&cur, LC_POS_TIMEOUT_MS, LC_READ_RETRY) == 0U) {
-        /* 读不到位置: 直接反向走满一个行程, 靠限位开关停下(和回零一样可靠) */
-        motor_move(1, (uint32_t)LC_TARGET_PULSE, LC_RETURN_RPM, LC_SCAN_ACC,
-                   MOTOR_MODE_REL_CUR, 0U);
-        can_report_event(CAN_EV_RETURN0, 4U, 0U);
-        no_move_valid = 0U;                    /* 读不到位置: 不做"没走"检测 */
-    } else {
-        delta = cur - s_base_pulse;
-        if ((delta <= LC_ZERO_TOL_PULSE) && (delta >= -LC_ZERO_TOL_PULSE)) {
-            lc_stop_settle();                  /* 先停稳, 避免下一轮 FD 被驱动丢弃 */
-            can_report_event(CAN_EV_RETURN0, 1U, 0U);
-            return 1U;
-        }
-        start_pos = cur;                       /* 记下出发位置, 用于"没走"检测 */
-        no_move_valid = 1U;
-        if ((delta < (LC_TARGET_PULSE * 2)) && (delta > -(LC_TARGET_PULSE * 2))) {
-            if (delta > 0) {
-                motor_move(1, (uint32_t)delta, LC_RETURN_RPM, LC_SCAN_ACC, MOTOR_MODE_REL_CUR, 0U);
-            } else {
-                motor_move(0, (uint32_t)(-delta), LC_RETURN_RPM, LC_SCAN_ACC, MOTOR_MODE_REL_CUR, 0U);
-            }
-        } else {
-            /* 位移离谱: 同样按整行程反向退回 */
-            motor_move(1, (uint32_t)LC_TARGET_PULSE, LC_RETURN_RPM, LC_SCAN_ACC,
-                       MOTOR_MODE_REL_CUR, 0U);
-            can_report_event(CAN_EV_RETURN0, 5U, 0U);
-        }
-    }
-
-    while (t < LC_RETURN_TIMEOUT_MS) {
-        app_service();                      /* 回零最长 30 秒, 期间照样应答上位机 */
-        if (app_abort_active() != 0U) {     /* 急停: 立刻停下 */
-            motor_stop();
-            can_report_event(CAN_EV_RETURN0, 3U, 0U);
+    uint32_t start = SysTick_GetTick();
+    for (;;) {
+        app_service();
+        if (app_abort_active() != 0U) {
             return 0U;
         }
-        DDL_DelayMS(20U);
-        t += 20U;
-
-        /* 撞到限位开关 = 物理 0 点, 直接以此为准(最可靠) */
-        if (lc_limit_active() != 0U) {
-            motor_stop();
-            DDL_DelayMS(30U);
-            motor_clear_alarm();          /* 0x0E 之后驱动可能被失能, 必须重新使能 */
-            DDL_DelayMS(30U);
-            motor_enable(1);
-            DDL_DelayMS(50U);
-            motor_zero_pos();
-            DDL_DelayMS(30U);
-            s_base_pulse = 0;
-            s_zero_pulse = 0;
-            can_report_event(CAN_EV_RETURN0, 2U, 0U);
+        if ((SysTick_GetTick() - start) >= MOTOR_HOME_FRAME_GAP_MS) {
             return 1U;
         }
-        /* 位置读数: 用 50ms 超时(原来 5ms 太紧, 经常读不到导致一直等) */
-        if (lc_read_pulse(&cur, LC_POS_TIMEOUT_MS, 1U) != 0U) {
-            fail_cnt = 0U;
-            delta = cur - s_base_pulse;
-            if ((delta <= LC_ZERO_TOL_PULSE) && (delta >= -LC_ZERO_TOL_PULSE)) {
-                lc_stop_settle();              /* 先停稳, 避免下一轮 FD 被驱动丢弃 */
-                can_report_event(CAN_EV_RETURN0, 1U, 0U);
-                return 1U;
-            }
-            /* 电机没走检测: 位置一直停在出发位置(容差内), 说明堵转没动 */
-            if (no_move_valid != 0U) {
-                if (lc_abs32(cur - start_pos) <= LC_NO_MOVE_TOL_PULSE) {
-                    no_move_t += 20U;
-                    if (no_move_t >= LC_RETURN_NO_MOVE_MS) {
-                        motor_stop();
-                        can_report_event(CAN_EV_RETURN0, 6U, 0U);
-                        return 0U;
-                    }
-                } else {
-                    no_move_t = 0U;
-                }
-            }
-        } else {
-            /* 连续读不到位置: 串口/驱动卡住, 别死等 30s(每轮 50ms 超时会拖到 150s),
-             * 快速放弃, 交给上层 fallback 到撞限位回零。 */
-            if (++fail_cnt >= LC_RETURN_READ_FAIL_MAX) {
-                motor_stop();
-                return 0U;
-            }
-        }
+        DDL_DelayMS(1U);
     }
+}
 
+/* 运动中每次读位置都要有硬时限。回程只下发一次 FD，失败后只停车。 */
+static uint8_t lc_return_fail_detail(uint8_t err, uint8_t result, uint8_t detail)
+{
     motor_stop();
-    motor_stop();
-    motor_stop();
-    can_report_event(CAN_EV_RETURN0, 3U, 0U);
+    motor_home_fail_return(err);
+    can_report_event(CAN_EV_RETURN0, result, detail);
     return 0U;
 }
 
-static uint8_t lc_scan_pass(uint8_t pass)
+static uint8_t lc_return_fail(uint8_t err, uint8_t result)
 {
-    uint32_t t_ms     = 0U;
-    uint32_t chk_ms   = 0U;
-    int32_t  raw      = 0;
-    int32_t  start_pos = 0;
-    uint32_t no_move_t = 0U;
-    uint16_t done_ref = 0U;                /* 出发时的 9F 到位计数 */
-    uint8_t  last_act;
-    uint8_t  act;
-    uint8_t  pos_valid = 0U;
+    return lc_return_fail_detail(err, result, 0U);
+}
+
+static uint8_t lc_return_limit_result(uint8_t ok)
+{
+    if (ok == 0U) {
+        /* 0x89 保留底层首因，0x88 区分触限收尾与坐标复核失败。 */
+        return lc_return_fail_detail(MOTOR_HOME_ERR_LIMIT, 3U, LC_RETURN_LIMIT_FAIL);
+    }
+    s_base_pulse = 0;
+    s_zero_pulse = 0;
+    can_report_event(CAN_EV_RETURN0, 2U, 0U);
+    return 1U;
+}
+
+static uint8_t lc_return_limit(void)
+{
+    motor_stop();
+    return lc_return_limit_result(motor_limit_finish());
+}
+
+/* 轮间按相对位置退回起点。PB4 不跟随位置查询降频，触发立即发 FE。 */
+static uint8_t lc_return_zero(void)
+{
+    uint32_t start = 0U, last_read = 0U, last_move = 0U;
+    int32_t last_pos = 0;
+    uint8_t moving = 0U;
+
+    motor_home_begin_return();
+    can_report_event(CAN_EV_RETURN0, 0U, 0U);
+    for (;;) {
+        uint32_t now;
+        int32_t pos;
+        int64_t delta;
+
+        if (motor_limit_is_active() != 0U) {
+            return lc_return_limit();
+        }
+        app_service();
+        if (app_abort_active() != 0U) {
+            return lc_return_fail(MOTOR_HOME_ERR_ABORT, 3U);
+        }
+        if (motor_limit_is_active() != 0U) {
+            return lc_return_limit();
+        }
+        now = SysTick_GetTick();
+        if ((moving != 0U) && ((now - start) >= LC_RETURN_TIMEOUT_MS)) {
+            return lc_return_fail(MOTOR_HOME_ERR_TIMEOUT, 3U);
+        }
+        if ((moving != 0U) && ((now - last_read) < LC_RETURN_POS_MS)) {
+            DDL_DelayMS(1U);
+            continue;
+        }
+
+        pos = motor_read_input_pulses(MOTOR_HOME_RX_TIMEOUT_MS);
+        if (motor_limit_is_active() != 0U) {
+            return lc_return_limit();
+        }
+        app_service();
+        if (app_abort_active() != 0U) {
+            return lc_return_fail(MOTOR_HOME_ERR_ABORT, 3U);
+        }
+        if (motor_limit_is_active() != 0U) {
+            return lc_return_limit();
+        }
+        if (pos == MOTOR_ERR_TIMEOUT) {
+            return lc_return_fail(MOTOR_HOME_ERR_POS, 4U);
+        }
+        last_read = SysTick_GetTick();
+        delta = (int64_t)pos - s_base_pulse;
+        if ((delta < -LC_ZERO_TOL_PULSE) || (delta > LC_SCAN_MAX_PULSE)) {
+            return lc_return_fail(MOTOR_HOME_ERR_POS, 5U);
+        }
+        if (delta <= LC_ZERO_TOL_PULSE) {
+            uint8_t detail, ok;
+            motor_stop();
+            if (motor_last_tx_ok() == 0U) {
+                return lc_return_fail(MOTOR_HOME_ERR_TX, 3U);
+            }
+            ok = motor_verify_return_stop(s_base_pulse, &detail);
+            if (motor_home_last_limit() != 0U) {
+                return lc_return_limit_result(ok);
+            }
+            if (ok == 0U) {
+                return lc_return_fail_detail(motor_home_last_error(), 3U, detail);
+            }
+            can_report_event(CAN_EV_RETURN0, 1U, 0U);
+            return 1U;
+        }
+        if (moving == 0U) {
+            if (lc_move_ready() == 0U) {
+                return lc_return_fail(MOTOR_HOME_ERR_ABORT, 3U);
+            }
+            if (motor_limit_is_active() != 0U) {
+                return lc_return_limit();
+            }
+            motor_move(1, (uint32_t)delta, LC_RETURN_RPM, LC_SCAN_ACC, MOTOR_MODE_REL_CUR, 0U);
+            if (motor_last_tx_ok() == 0U) {
+                return lc_return_fail(MOTOR_HOME_ERR_TX, 3U);
+            }
+            moving = 1U;
+            start = last_move = last_read = SysTick_GetTick();
+            last_pos = pos;
+        } else if (((int64_t)last_pos - pos) > LC_NO_MOVE_TOL_PULSE) {
+            last_pos = pos;
+            last_move = last_read;
+        } else if (((int64_t)pos - last_pos) > LC_NO_MOVE_TOL_PULSE) {
+            return lc_return_fail(MOTOR_HOME_ERR_POS, 5U);
+        } else if ((last_read - last_move) >= LC_RETURN_NO_MOVE_MS) {
+            return lc_return_fail(MOTOR_HOME_ERR_NOMOVE, 6U);
+        }
+    }
+}
+
+static lc_result_t lc_pass_fail(lc_result_t reason, uint8_t result)
+{
+    motor_stop();
+    can_report_event(CAN_EV_PASS_DONE, result, s_pass_edges);
+    return reason;
+}
+
+static lc_result_t lc_scan_pass(uint8_t pass)
+{
+    uint32_t start, last_check, last_move;
+    int32_t last_pos;
+    uint16_t done_ref;
+    uint8_t last_act;
 
     s_pass_edges = 0U;
     last_act = lc_sensor_active();
-    /* RESULT = 本轮开始时传感器电平(诊断用), DETAIL = 轮次 */
     can_report_event(CAN_EV_PASS_START, last_act, pass);
 
-    /* 每轮开始前先把驱动"解锁": 只发 enable 是不够的,
-     * 堵转/过流保护一旦锁存, enable 会被忽略 -> 指令发下去电机不动
-     */
-    motor_clear_alarm();
-    DDL_DelayMS(20U);
-    motor_enable(1);
-    DDL_DelayMS(100U);
-    lc_wait_driver_ready(300U);            /* 等上一段回 0 运动完全结束再发 FD */
-    motor_flush_rx();
-    /* 读出发位置, 用于"电机没走"检测(FD 发出前电机还没走) */
-    if (lc_read_pulse(&start_pos, LC_POS_TIMEOUT_MS, 3U) != 0U) {
-        pos_valid = 1U;
+    /* 只检查使能和保护，绝不在标定中清保护、恢复扭矩或补发运动。 */
+    app_service();
+    if (app_abort_active() != 0U) {
+        return lc_pass_fail(LC_RESULT_TIMEOUT, 0xFFU);
     }
-    done_ref = g_motor_done_cnt;           /* 记下出发时的 9F 计数 */
-    lc_move_forward(LC_TARGET_PULSE);
-
-    /* 起步确认: 回 0 刚到位时 FD 可能被驱动丢弃, 400ms 没动就重发一次。
-     * 第一个凸点在 118mm(约 3.7s)之后, 这个等待不会漏检。 */
-    DDL_DelayMS(400U);
-    if (lc_read_pulse(&raw, LC_POS_TIMEOUT_MS, 2U) != 0U) {
-        if (pos_valid == 0U) {
-            start_pos = raw;               /* 起点没读到: 以这里为起点做没走检测 */
-            pos_valid = 1U;
-        } else if (lc_abs32(raw - start_pos) <= LC_NO_MOVE_TOL_PULSE) {
-            lc_move_forward(LC_TARGET_PULSE);   /* 没动: 重发 FD 一次 */
-            DDL_DelayMS(50U);
-        }
+    if ((motor_read_faults() & MOTOR_FLT_FAIL_MASK) != 0U) {
+        return lc_pass_fail(LC_RESULT_POS_ERR, 0xFFU);
     }
+    last_pos = motor_read_input_pulses(LC_POS_TIMEOUT_MS);
+    if ((last_pos == MOTOR_ERR_TIMEOUT) ||
+        (((int64_t)last_pos - s_base_pulse) > LC_ZERO_TOL_PULSE) ||
+        (((int64_t)s_base_pulse - last_pos) > LC_ZERO_TOL_PULSE)) {
+        return lc_pass_fail(LC_RESULT_POS_ERR, 0xFFU);
+    }
+    if (lc_move_ready() == 0U) {
+        return lc_pass_fail(LC_RESULT_TIMEOUT, 0xFFU);
+    }
+    done_ref = g_motor_done_cnt;
+    motor_move(0, (uint32_t)LC_TARGET_PULSE, LC_SCAN_RPM, LC_SCAN_ACC, MOTOR_MODE_REL_CUR, 0U);
+    if (motor_last_tx_ok() == 0U) {
+        return lc_pass_fail(LC_RESULT_POS_ERR, 0xFFU);
+    }
+    start = last_check = last_move = SysTick_GetTick();
 
     for (;;) {
-        app_service();                      /* 扫描 20 多秒, 期间照样应答上位机 */
-        if (app_abort_active() != 0U) {     /* 急停: 立刻停下 */
-            motor_stop();
-            motor_stop();
-            return 0U;
+        uint32_t now;
+        int32_t raw;
+        int64_t delta;
+        uint8_t act;
+        uint8_t edge = 0U;
+
+        app_service();
+        if (app_abort_active() != 0U) {
+            return lc_pass_fail(LC_RESULT_TIMEOUT, 0xFFU);
         }
         DDL_DelayMS(LC_POLL_MS);
-        t_ms += LC_POLL_MS;
-
         act = lc_sensor_active();
         if ((last_act == 0U) && (act != 0U)) {
             DDL_DelayMS(LC_EDGE_DEBOUNCE_MS);
-            if (lc_sensor_active() != 0U) {
+            act = lc_sensor_active();
+            if (act != 0U) {
                 s_pass_edges++;
-                if (lc_read_pulse(&raw, LC_POS_TIMEOUT_FAST_MS, 2U) != 0U) {
-                    lc_slot_add(raw - s_base_pulse, pass);
-                }
-                last_act = 1U;
-                continue;
+                edge = 1U;
             }
-            act = 0U;
         }
         last_act = act;
-
-        /* 扫描结束: 电机 FD 到位会主动发 9F, 计数变化即到达 1400 目标。
-         * 优先用 9F 判终点, 不再高频读位置(下面 1s 核对只作兜底)。 */
-        if (g_motor_done_cnt != done_ref) {
+        now = SysTick_GetTick();
+        if ((now - start) >= LC_PASS_TIMEOUT_MS) {
+            return lc_pass_fail(LC_RESULT_TIMEOUT, 0xFFU);
+        }
+        /* 9F 只触发位置复核。与凸点采样、定时查询合并，先检查超程。 */
+        if ((edge == 0U) && (done_ref == g_motor_done_cnt) &&
+            ((now - last_check) < LC_POS_CHECK_MS)) {
+            continue;
+        }
+        done_ref = g_motor_done_cnt;
+        last_check = now;
+        raw = motor_read_input_pulses(MOTOR_HOME_RX_TIMEOUT_MS);
+        if (raw == MOTOR_ERR_TIMEOUT) {
+            return lc_pass_fail(LC_RESULT_POS_ERR, 0xFFU);
+        }
+        delta = (int64_t)raw - s_base_pulse;
+        if ((delta > LC_SCAN_MAX_PULSE) || (delta < -LC_ZERO_TOL_PULSE)) {
+            return lc_pass_fail(LC_RESULT_POS_ERR, 0xFEU);
+        }
+        if (edge != 0U) {
+            lc_slot_add((int32_t)delta, pass);
+        }
+        if (delta >= (LC_TARGET_PULSE - LC_ARRIVE_TOL_PULSE)) {
             break;
         }
-
-        /* 理论到位时间兜底: 检测到凸点(电机确实在走)且时间到点,
-         * 即使 9F 没采到、读位置也失败, 也按"已到位"收尾, 避免整轮超时。 */
-        if ((s_pass_edges != 0U) && (t_ms >= LC_SCAN_ARRIVE_MS)) {
-            break;
-        }
-
-        if (t_ms >= LC_PASS_TIMEOUT_MS) {
-            motor_stop();
-            motor_stop();
-            motor_stop();
-            can_report_event(CAN_EV_PASS_DONE, 0xFFU, s_pass_edges);
-            return 0U;
-        }
-
-        chk_ms += LC_POLL_MS;
-        if (chk_ms >= LC_POS_CHECK_MS) {
-            chk_ms = 0U;
-            if (lc_read_pulse(&raw, LC_POS_TIMEOUT_FAST_MS, 1U) != 0U) {
-                if ((raw - s_base_pulse) >= (LC_TARGET_PULSE - LC_ARRIVE_TOL_PULSE)) {
-                    break;
-                }
-                /* 超程保护: 冲过目标 20mm 立刻停, 防止位置读失败时一路冲到底 */
-                if ((raw - s_base_pulse) > (LC_TARGET_PULSE + (LC_ARRIVE_TOL_PULSE * 10))) {
-                    motor_stop();
-                    motor_stop();
-                    can_report_event(CAN_EV_PASS_DONE, 0xFEU, s_pass_edges);
-                    return 0U;
-                }
-                /* 电机没走检测: 位置一直没离开出发位置(容差内), 说明堵转没动 */
-                if (pos_valid != 0U) {
-                    if (lc_abs32(raw - start_pos) <= LC_NO_MOVE_TOL_PULSE) {
-                        no_move_t += LC_POS_CHECK_MS;
-                        if (no_move_t >= LC_SCAN_NO_MOVE_MS) {
-                            motor_stop();
-                            motor_stop();
-                            motor_stop();
-                            can_report_event(CAN_EV_PASS_DONE, 0xFFU, s_pass_edges);
-                            return 0U;
-                        }
-                    } else {
-                        no_move_t = 0U;
-                    }
-                }
-            }
+        if (((int64_t)raw - last_pos) > LC_NO_MOVE_TOL_PULSE) {
+            last_pos = raw;
+            last_move = now;
+        } else if ((now - last_move) >= LC_SCAN_NO_MOVE_MS) {
+            return lc_pass_fail(LC_RESULT_TIMEOUT, 0xFFU);
         }
     }
 
     motor_stop();
-    motor_stop();
-    motor_stop();
-    can_report_event(CAN_EV_PASS_DONE, (uint8_t)lc_confirmed_count(), s_pass_edges);
-
-    /* 扫描结束主动软复位串口/驱动: 高频查询后串口可能短暂卡住,
-     * 否则下一轮回 0 时读位置会持续失败(每轮 50ms 超时把 30s 拖成 150s)。 */
-    (void)can_serial_recover();
-
-    return 1U;
+    if ((motor_last_tx_ok() == 0U) || (can_serial_recover() == 0U)) {
+        return lc_pass_fail(LC_RESULT_POS_ERR, 0xFFU);
+    }
+    if (app_abort_active() != 0U) {
+        return lc_pass_fail(LC_RESULT_TIMEOUT, 0xFFU);
+    }
+    can_report_event(CAN_EV_PASS_DONE, lc_confirmed_count(), s_pass_edges);
+    return LC_RESULT_NONE;  /* 本轮结束，确认点数由 lc_scan_all 判断 */
 }
 
 /* ================= 汇总点位 ================= */
@@ -724,8 +695,15 @@ uint8_t lc_comp_persist(void)
         return 0U;
     }
 
-    s_ref_valid = 0U;
-    return lc_ref_load();
+    {
+        /* 重载会按参考点数把 max_r 清 0/valid_cnt 改成 count;
+         * 主动校准上报应保留本轮真实测量统计 */
+        lc_check_t meas = s_check;
+        s_ref_valid = 0U;
+        ret = lc_ref_load();
+        s_check = meas;
+        return ret;
+    }
 }
 
 uint8_t lc_ref_clear(void)
@@ -1048,66 +1026,47 @@ uint8_t lc_goto_mark(uint8_t idx)
 /* ================= 多轮主流程 ================= */
 static lc_result_t lc_scan_all(uint8_t do_home)
 {
-    lc_result_t res = LC_RESULT_NONE;
+    int32_t base;
     uint8_t pass;
 
+    app_service();
+    if (app_abort_active() != 0U) {
+        motor_stop();
+        return LC_RESULT_TIMEOUT;
+    }
+    if ((do_home != 0U) && (motor_limit_home_slow() == 0U)) {
+        return LC_RESULT_HOME_FAIL;  /* 仅在本次明确要求重新标定时执行 */
+    }
+    base = motor_read_input_pulses(LC_POS_TIMEOUT_MS);
     if (do_home != 0U) {
-        if (motor_limit_home_slow() == 0U) {   /* 重新标定零点: 10RPM 慢速 */
+        if ((base < -MOTOR_HOME_ZERO_TOL_PULSE) || (base > MOTOR_HOME_ZERO_TOL_PULSE)) {
+            motor_stop();
+            motor_home_fail_return(MOTOR_HOME_ERR_POS);
             return LC_RESULT_HOME_FAIL;
         }
-        /* 回零后重新记一次原点读数, 作为"是否从原点出发"的判据 */
-        if (lc_read_pulse(&s_zero_pulse, LC_POS_TIMEOUT_MS, LC_READ_RETRY) == 0U) {
-            return LC_RESULT_POS_ERR;
-        }
-    }
-
-    motor_enable(1U);
-    DDL_DelayMS(100U);
-    motor_flush_rx();
-    if (lc_read_pulse(&s_base_pulse, LC_POS_TIMEOUT_MS, LC_READ_RETRY) == 0U) {
+        s_zero_pulse = base;
+    } else if ((base == MOTOR_ERR_TIMEOUT) ||
+               (((int64_t)base - s_zero_pulse) > LC_SCAN_START_TOL_PULSE) ||
+               (((int64_t)s_zero_pulse - base) > LC_SCAN_START_TOL_PULSE)) {
+        motor_stop();
         return LC_RESULT_POS_ERR;
     }
-    {
-        int32_t d = s_base_pulse - s_zero_pulse;
-        if (d < 0) {
-            d = -d;
-        }
-        if (d > LC_SCAN_START_TOL_PULSE) {
-            return LC_RESULT_POS_ERR;
-        }
-    }
+    s_base_pulse = base;
 
     for (pass = 0U; pass < LC_PASS_MAX; pass++) {
-        if (pass > 0U) {
-            if (lc_return_zero() == 0U) {
-                /* 快速回 0 失败(位置读不到 + 限位没触发): 改用 10RPM 慢速撞限位。
-                 * 它自带"解除保护 + 使能 + 重试", 1400mm @8mm/s 约 175 秒,
-                 * 比直接放弃可靠得多, 否则这台设备上标定永远过不去。
-                 */
-                if (motor_limit_home_slow() == 0U) {
-                    res = LC_RESULT_TIMEOUT;
-                    break;
-                }
-                /* 回零已完成 0x0A 清零, 坐标就是 0 */
-                s_base_pulse = 0;
-                s_zero_pulse = 0;
-                can_report_event(CAN_EV_RETURN0, 2U, 0U);
-            }
+        lc_result_t res;
+        if ((pass > 0U) && (lc_return_zero() == 0U)) {
+            return LC_RESULT_HOME_FAIL;
         }
-        if (lc_scan_pass(pass) == 0U) {
-            res = LC_RESULT_TIMEOUT;
-            break;
+        res = lc_scan_pass(pass);
+        if (res != LC_RESULT_NONE) {
+            return res;
         }
-        /* 确认点数达到 LC_MIN_VALID(10) 才算完: 现在 10 个凸点都能稳定检出,
-         * 要求全部确认, 少一个就继续下一轮(最多 LC_PASS_MAX 轮)。
-         */
         if (lc_confirmed_count() >= LC_MIN_VALID) {
-            res = LC_RESULT_ALL;
-            break;
+            return LC_RESULT_ALL;
         }
     }
-
-    return (res == LC_RESULT_NONE) ? LC_RESULT_INCOMPLETE : res;
+    return LC_RESULT_INCOMPLETE;
 }
 
 lc_result_t lc_scan_run(uint8_t do_home)
@@ -1128,6 +1087,9 @@ lc_result_t lc_scan_run(uint8_t do_home)
     }
 
     s_result = lc_scan_all(do_home);
+    if (s_result != LC_RESULT_ALL) {
+        return s_result;   /* 失败时不发布部分点位，也不更新补偿 */
+    }
     lc_build_points();
 
     if (lc_ref_ensure() != 0U) {

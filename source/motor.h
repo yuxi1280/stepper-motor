@@ -43,6 +43,7 @@ void motor_init(void);
 
 /* ---- 底层 ---- */
 void motor_tx(uint8_t addr, uint8_t code, const uint8_t *data, uint8_t len);
+uint8_t motor_last_tx_ok(void);           /* 紧跟发送调用检查，1=整帧已入队 */
 
 /* ---- 地址/校验配置 ---- */
 void motor_set_addr(uint8_t addr);
@@ -89,25 +90,45 @@ int32_t motor_deg_to_pulse(int32_t deg_x100);  /* deg_x100: 角度*100, 返回�
  */
 #define MOTOR_SLOW_HOME_RPM       (10U)
 #define MOTOR_SLOW_HOME_TIMEOUT_MS (210000U)
-/* 回零运动中的串口查询超时: 必须远小于"限位触发到停车的允许行程".
- * 50ms @60RPM = 3mm 盲走, 会把限位摇臂压到底触发堵转; 5ms = 0.3mm.
- */
+/* 回零期间按 SysTick 限制单次查询时间。检测不到位移只停车报错，不自动重发。 */
 #define MOTOR_HOME_RX_TIMEOUT_MS (5U)
-/* 回零时电机"没走"检测: 位置连续这么久没离开出发位置(容差内),
- * 说明 F6 命令被堵转保护丢弃、电机没动。此时解除保护 + 重新发一遍 F6,
- * 重发这么多次仍没走才放弃。 */
 #define MOTOR_NO_MOVE_TOL_PULSE (100)          /* 1.5mm 容差 */
-#define MOTOR_NO_MOVE_MS        (2000U)        /* 2 秒位置不动就重发 */
-#define MOTOR_RESEND_MAX        (2U)           /* 最多重发 F6 的次数 */
+#define MOTOR_NO_MOVE_MS        (2000U)
+#define MOTOR_HOME_FRAME_GAP_MS (4U)           /* 发送完成后留出帧间隔 */
+#define MOTOR_HOME_TX_TIMEOUT_MS (10U)
 
+void motor_home_begin_return(void);     /* 快速回程开始，清空上次诊断 */
+void motor_home_fail_return(uint8_t err); /* 仅记录快速回程首次错误 */
+uint8_t motor_verify_return_stop(int32_t base, uint8_t *detail); /* 坐标回程 FE 后确认静止，迟到触限转入触限收尾 */
+uint8_t motor_limit_finish(void);        /* 已触限并发 FE: 停稳/保护/清零/回读校验 */
 uint8_t motor_limit_home(void);          /* 常规回零(60RPM) 返回1=成功 0=失败 */
 uint8_t motor_limit_home_slow(void);     /* 慢速回零(10RPM): 开机/零点不可靠/丢失时用 */
 uint8_t motor_limit_is_active(void);     /* 1=限位开关当前触发(低电平) */
+#define MOTOR_LIMIT_RELEASE_MS       (10U)   /* 连续释放后立即恢复低沿停车 */
+#define MOTOR_LIMIT_DEPART_MAX_MS   (300U)   /* 最迟开始连续释放的时刻，不含消抖 */
+#define MOTOR_LIMIT_DEPART_PULSE     (266)   /* 约 4mm，正向离开时 PB4 仍低的采样上限 */
+#define MOTOR_LIMIT_REVERSE_PULSE    (200)   /* 起步反向异常的判据不随正向阈值放宽 */
+#define MOTOR_LIMIT_HIT               (1U)
+#define MOTOR_LIMIT_NOT_RELEASED      (2U)
+/* 仅记录最近一次从已核实零点正向离开的工位 FD。状态值对应 0F 子命令 03。 */
+enum {
+    MOTOR_DEPART_NONE = 0, MOTOR_DEPART_ACTIVE = 1, MOTOR_DEPART_RELEASED = 2,
+    MOTOR_DEPART_TIMEOUT = 3, MOTOR_DEPART_DISTANCE = 4, MOTOR_DEPART_REVERSE = 5,
+    MOTOR_DEPART_NO_POSITION = 6, MOTOR_DEPART_CANCELLED = 7
+};
+typedef struct {
+    uint8_t slot, status, bounced;
+    uint16_t first_ms, stable_ms;     /* 自 FD 入队起，UINT16_MAX=未观察到 */
+    int32_t delta;                    /* 最后有效的 32 相对起点位移，INT32_MIN=无 */
+} motor_departure_t;
+void motor_limit_begin_departure(uint8_t slot);
+void motor_limit_note_position(int32_t start, int32_t position);
+const motor_departure_t *motor_limit_last_departure(void);
+uint8_t motor_limit_departing(void);
+uint8_t motor_limit_bounced(void);
 void motor_limit_task(void);             /* 主循环每轮调用: 限位沿检测 */
-#define MOTOR_HOME_PWR_RETRY    (1U)     /* 掉电后重上电/重归零的最多重试次数 */
-/* 顶到硬限位被驱动保护后, 先反方向退约 8mm 再重试回零,
- * 解开"车架越过开关、后续回零一直堵转"的死锁 */
-#define MOTOR_HOME_BACKOFF_PULSE (540)
+uint8_t motor_limit_take_hit(void);       /* 读清停车事件，0 或 MOTOR_LIMIT_HIT/NOT_RELEASED */
+uint8_t motor_fd_reply(void);             /* 最近一次 FD 独立应答，首个 E2/EE 锁存到下次 FD */
 
 /* ===== 机械参数(示例: 16齿 S3M 同步轮) =====
  * S3M 节距 3.000mm -> 每圈皮带行程 = 16 * 3 = 48mm
@@ -184,11 +205,27 @@ uint16_t motor_read_faults(void);       /* 读 0x3A/0x3B, 返回 MOTOR_FLT_xxx �
 #define MOTOR_HOME_ERR_TIMEOUT (1U)     /* 限位未触发/超时 */
 #define MOTOR_HOME_ERR_ABORT   (2U)     /* 急停/停止中止 */
 #define MOTOR_HOME_ERR_DRIVER  (3U)     /* 驱动保护/松轴/状态读不到 */
-#define MOTOR_HOME_ERR_NOSTOP  (4U)     /* 限位后没确认停稳 */
+#define MOTOR_HOME_ERR_NOSTOP  (4U)     /* 坐标停车或触限后没确认停稳 */
 #define MOTOR_HOME_ERR_POS     (5U)     /* 归零后坐标回读校验失败 */
+#define MOTOR_HOME_ERR_LIMIT   (6U)     /* 触限后限位未保持/消抖确认失败 */
+#define MOTOR_HOME_ERR_NOMOVE  (7U)     /* 连续无位移 */
+#define MOTOR_HOME_ERR_TX      (8U)     /* 发送未入队或发送超时 */
+#define MOTOR_STOP_CONFIRM_MS  (600U)   /* FE 后确认停稳上限，轮间坐标停车含初始等待 */
+
+#define MOTOR_HOME_STAGE_NONE     (0U)
+#define MOTOR_HOME_STAGE_PRECHECK (1U)
+#define MOTOR_HOME_STAGE_SEEK     (2U)
+#define MOTOR_HOME_STAGE_STOP     (3U)
+#define MOTOR_HOME_STAGE_LIMIT    (4U)
+#define MOTOR_HOME_STAGE_VERIFY   (5U)
+#define MOTOR_HOME_STAGE_ZERO     (6U)
 
 uint8_t  motor_home_last_error(void);
 uint16_t motor_home_last_faults(void);
+uint8_t  motor_home_last_stage(void);
+uint8_t  motor_home_last_status(void);       /* 最近一次检查的 3A，0xFF 表示无读数 */
+uint8_t  motor_home_last_home_status(void);  /* 最近一次检查的 3B，0xFF 表示无读数 */
+uint8_t  motor_home_last_limit(void);        /* 本次是否采到过有效限位 */
 
 #define MOTOR_HOME_ZERO_TOL_PULSE (50)  /* 归零后 0x32 允许残留(0.75mm) */
 

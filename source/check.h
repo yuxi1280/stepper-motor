@@ -20,7 +20,7 @@
 #define CHECK_ADC_VREF_MV     (3300U)     /* ADC 参考电压(mV)*/
 #define CHECK_ADC_FULL_SCALE  (4095U)     /* 12bit 满量程 */
 #define CHECK_AVG_CNT         (8U)        /* 软件平均次数 */
-#define CHECK_TICK_DIV        (10U)       /* 主循环每 N 次调用采一次 */
+#define CHECK_SAMPLE_MS       (10U)       /* 采样周期(真实 ms, 按 SysTick 计时) */
 
 /* ---- 过流阈值(mA) ---- */
 #define CHECK_CURRENT_THRESH_MA (2500U)
@@ -42,6 +42,7 @@ void     check_calib_zero(void);        /* 把当前值标定为零点(确认无
 uint16_t check_current_ma(void);        /* 最近一次电流(mA) */
 uint16_t check_adc_raw(void);           /* 最近一次 ADC 原始值 */
 uint8_t  check_is_overcurrent(void);    /* 1=已发生过流(锁存, 不自动清) */
+uint8_t  check_overcurrent_present(void); /* 现场采样: 1=当前电流仍超阈值/采样失败 */
 void     check_clear_overcurrent(void); /* 手动清除过流标志 */
 /* 过流动作 */
 void check_overcurrent_action(void);

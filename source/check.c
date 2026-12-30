@@ -7,7 +7,8 @@ uint16_t g_check_adc_raw  = 0U;
 uint16_t g_check_current  = 0U;
 uint8_t  g_check_oc       = 0U;
 
-static uint8_t  s_tick   = 0U;
+static uint32_t s_lastSampleMs = 0U;
+static uint8_t  s_sampleStarted = 0U;
 static uint8_t  s_oc_cnt = 0U;            /* 过流消抖计数 */
 
 
@@ -24,9 +25,11 @@ static uint16_t check_adc_read(void)
     uint16_t v;
 
     (void)ADC_Start(CM_ADC1);
-    while ((ADC_GetStatus(CM_ADC1, ADC_FLAG_EOCA) == RESET) && (timeout-- > 0UL)) {
+    while ((ADC_GetStatus(CM_ADC1, ADC_FLAG_EOCA) == RESET) && (timeout > 0UL)) {
+        timeout--;
     }
-    if (timeout == 0UL) {
+    if ((timeout == 0UL) &&
+        (ADC_GetStatus(CM_ADC1, ADC_FLAG_EOCA) == RESET)) {
         (void)ADC_Stop(CM_ADC1);
         ADC_ClearStatus(CM_ADC1, ADC_FLAG_EOCA);
         return 0xFFFFU;
@@ -100,6 +103,9 @@ void check_init(void)
 
     /* 5. 纯轮询, 关掉 EOCA 中断(若用中断, ISR 里必须清 EOCA 标志, 否则中断风暴) */
     ADC_IntCmd(CM_ADC1, ADC_INT_EOCA, DISABLE);
+    s_lastSampleMs  = 0U;
+    s_sampleStarted = 0U;
+    s_oc_cnt        = 0U;
 
 #if (CHECK_ZERO_CALIB != 0U)
     check_calib_zero();                  /* 上电按零电流标定一次 */
@@ -133,15 +139,22 @@ void check_task(void)
 {
     uint16_t raw;
     uint16_t cur;
+    uint32_t now = SysTick_GetTick();
 
-    if (++s_tick < CHECK_TICK_DIV) {
-        return;
+    if ((s_sampleStarted != 0U) &&
+        ((now - s_lastSampleMs) < CHECK_SAMPLE_MS)) {
+        return;                          /* 按真实时间定周期, 不按调用次数 */
     }
-    s_tick = 0U;
+    if ((now - s_lastSampleMs) > (2U * CHECK_SAMPLE_MS)) {
+        s_oc_cnt = 0U;                   /* 不跨越未采样的运动间隔累积过流 */
+    }
+    s_lastSampleMs  = now;
+    s_sampleStarted = 1U;
 
     raw = check_adc_read_avg();
     if (raw == 0xFFFFU) {
-        return;                          /* 采样失败, 保留上次值 */
+        s_oc_cnt = 0U;                   /* 采样失败: 不能把旧计数算作连续过流 */
+        return;                          /* 保留上次显示值 */
     }
     g_check_adc_raw = raw;
     cur = check_adc_to_ma(raw);
@@ -164,6 +177,20 @@ void check_task(void)
 
 /* ------------------------- 查询 / 清除 ------------------------- */
 uint16_t check_current_ma(void)          { return g_check_current; }
+
+/* 现场采样一次, 判断当前电流是否仍超过阈值(0x05 清故障前确认故障源已消失)。
+ * 采样失败按"仍存在"处理, 不能确认安全就不放行。 */
+uint8_t check_overcurrent_present(void)
+{
+    uint16_t raw = check_adc_read_avg();
+
+    if (raw == 0xFFFFU) {
+        return 1U;
+    }
+    g_check_adc_raw = raw;
+    g_check_current = check_adc_to_ma(raw);
+    return (g_check_current > CHECK_CURRENT_THRESH_MA) ? 1U : 0U;
+}
 uint16_t check_adc_raw(void)             { return g_check_adc_raw; }
 uint8_t  check_is_overcurrent(void)      { return g_check_oc; }
 void     check_clear_overcurrent(void)   { g_check_oc = 0U; s_oc_cnt = 0U; }
@@ -171,6 +198,6 @@ void     check_clear_overcurrent(void)   { g_check_oc = 0U; s_oc_cnt = 0U; }
 /* ------------------------- 过流动作 ------------------------- */
 __WEAKDEF void check_overcurrent_action(void)
 {
-    /* 总轨 2.5A: L3 致命 -> 立即急停(步进失能 + 舵机释放) 并上报 0x89 */
+    /* 舵机支路 2.5A: L3 致命 -> 立即急停(步进失能 + 舵机释放) 并上报 0x89 */
     can_raise_fault(CAN_F_OVERCURRENT, CAN_LV_FATAL, CAN_SRC_POWER, check_current_ma());
 }

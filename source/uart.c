@@ -4,67 +4,71 @@
 static uart_tx_buf_t g_uart0_tx_buf = {.head = 0, .tail = 0};
 static uart_rx_buf_t g_uart0_rx_buf = {.head = 0, .tail = 0};
 static uart_t      g_uart0;
+static volatile uart_stats_t s_uart0_stats;
+static volatile bool s_uart0_ready;
+
+#define UART_RX_ERRORS (USART_FLAG_OVERRUN | USART_FLAG_FRAME_ERR | USART_FLAG_PARITY_ERR)
 
 /* ==================== 通用框架 ==================== */
 
-#define UART_TX_WAIT_MS     (50U)
+/* 环形队列保留一格。检查空间后整帧写入，最后一次性发布 tail。
+ * 临界区内不等待硬件，只有 TXE 中断可以写 TDR、推进 head。 */
+static bool tx_enqueue(const uart_t *u, const uint8_t *data, uint16_t len, bool start)
+{
+    uint32_t primask = __get_PRIMASK();
+    uint32_t tail;
+    uint32_t free_bytes;
+    uint16_t i;
+    bool ok = false;
 
-/* 只入发送缓冲, 不立即启动发送 */
+    __disable_irq();
+    if (((u != &g_uart0) || s_uart0_ready) && (data != NULL) && (len != 0U)) {
+        tail = u->t_buf->tail;
+        free_bytes = (u->t_buf->head - tail - 1U) & (UART_BUF_TX_MAX - 1U);
+        if (len <= free_bytes) {
+            for (i = 0U; i < len; i++) {
+                u->t_buf->dat[tail] = (char)data[i];
+                tail = BUF_NEXT(tail, u->t_buf->dat);
+            }
+            u->t_buf->tail = tail;
+            if (start) {
+                u->start_tx();
+            }
+            ok = true;
+        }
+    }
+    if (!ok && (u == &g_uart0)) {
+        s_uart0_stats.tx_fail++;
+    }
+    __set_PRIMASK(primask);
+    return ok;
+}
+
 static bool buf_write_1B_no_tx(const uart_t *u, char c)
 {
-    uint32_t tail = BUF_NEXT(u->t_buf->tail, u->t_buf->dat);
-    uint32_t wait = 0U;
-
-    while (u->t_buf->head == tail) {
-        u->uart_suspend_handle();
-        if (++wait > UART_TX_WAIT_MS) {
-            return false;                  /* 通道卡死: 丢弃本字节 */
-        }
-        DDL_DelayMS(1U);
-    }
-    u->t_buf->dat[u->t_buf->tail] = c;
-    u->t_buf->tail = tail;
-    return true;
+    return tx_enqueue(u, (const uint8_t *)&c, 1U, false);
 }
 
 /* 入缓冲并启动发送 */
 static bool buf_write_char(const uart_t *u, char c)
 {
-    uint32_t tail = BUF_NEXT(u->t_buf->tail, u->t_buf->dat);
-    uint32_t wait = 0U;
-
-    while (u->t_buf->head == tail) {
-        u->uart_suspend_handle();
-        if (++wait > UART_TX_WAIT_MS) {
-            return false;                  /* 通道卡死: 丢弃本字节 */
-        }
-        DDL_DelayMS(1U);
-    }
-    u->t_buf->dat[u->t_buf->tail] = c;
-    u->t_buf->tail = tail;
-    u->start_tx();
-    return true;
+    return tx_enqueue(u, (const uint8_t *)&c, 1U, true);
 }
 
 /* 发送字符串 */
 static void buf_write_s(const uart_t *u, const char *str)
 {
-    char *p, c;
-    p = (char *)str;
-    while ((c = *p++) != '\0') {
-        u->buf_write_1B_no_tx(u, c);
+    uint16_t len = 0U;
+    while ((str != NULL) && (len < UART_BUF_TX_MAX) && (str[len] != '\0')) {
+        len++;
     }
-    u->start_tx();
+    (void)tx_enqueue(u, (const uint8_t *)str, len, true);
 }
 
 /* 发送指定长度数据 */
 static void buf_write_n(const uart_t *u, const uint8_t *str, uint16_t n)
 {
-    uint8_t *p = (uint8_t *)str;
-    while (n--) {
-        u->buf_write_1B_no_tx(u, (char)*p++);
-    }
-    u->start_tx();
+    (void)tx_enqueue(u, str, n, true);
 }
 
 /* 从接收缓冲读取一字节; 空则返回 (uint16_t)-1 */
@@ -91,9 +95,31 @@ static bool r_buf_empty_check(const uart_t *u)
 
 /* ==================== 硬件层(LL 库) ====================
  * USART1: PA03 = RX(FUNC_33) / PA04 = TX(FUNC_32), 已在 main.c App_PortCfg 配置
- * RI/TI 走共享中断 -> INT136_IRQn
+ * EI/RI/TI 走共享中断 -> INT136_IRQn
  * 注意: 下面三个中断函数名必须与 DDL 弱符号一致, 不能改名!
  */
+
+/* HC32F460 的 PE/FE/ORE 由 CR1 清错位清除。共享中断使用先前的 SR
+ * 快照派发 EI/RI，出错时丢弃该字节，RI 再查 RXNE 避免重复入队。 */
+void USART1_RxError_IrqHandler(void)
+{
+    uint32_t flags = CM_USART1->SR & UART_RX_ERRORS;
+
+    if (flags == 0U) {
+        return;
+    }
+    (void)USART_ReadData(CM_USART1);
+    USART_ClearStatus(CM_USART1, flags);
+    if ((flags & USART_FLAG_OVERRUN) != 0U) {
+        s_uart0_stats.rx_overrun++;
+    }
+    if ((flags & USART_FLAG_FRAME_ERR) != 0U) {
+        s_uart0_stats.rx_frame++;
+    }
+    if ((flags & USART_FLAG_PARITY_ERR) != 0U) {
+        s_uart0_stats.rx_parity++;
+    }
+}
 
 /* 接收完成中断: 读 RDR 存入接收缓冲 */
 void USART1_RxFull_IrqHandler(void)
@@ -101,14 +127,18 @@ void USART1_RxFull_IrqHandler(void)
     uint8_t  c;
     uint32_t tail;
 
-    (void)CM_USART1->SR;                 /* 读 SR 清 ORE/FE/PE 等错误标志 */
-
-    if (USART_GetStatus(CM_USART1, USART_FLAG_RX_FULL)) {
+    if ((CM_USART1->SR & UART_RX_ERRORS) != 0U) {
+        USART1_RxError_IrqHandler();
+        return;
+    }
+    if (USART_GetStatus(CM_USART1, USART_FLAG_RX_FULL) == SET) {
         c    = (uint8_t)USART_ReadData(CM_USART1);
         tail = BUF_NEXT(g_uart0.r_buf->tail, g_uart0.r_buf->dat);
         if (tail != g_uart0.r_buf->head) {
             g_uart0.r_buf->dat[g_uart0.r_buf->tail] = (char)c;
             g_uart0.r_buf->tail = tail;
+        } else {
+            s_uart0_stats.rx_overflow++;
         }
     }
 }
@@ -127,41 +157,22 @@ void USART1_TxEmpty_IrqHandler(void)
     }
 }
 
-/* 接收错误中断: 读 SR + RDR 清标志, 丢弃错误数据 */
-void USART1_RxError_IrqHandler(void)
-{
-    (void)CM_USART1->SR;
-    (void)USART_ReadData(CM_USART1);
-}
-
-/* 发送缓冲满时的挂起处理(按需实现) */
 static void uart_suspend_handle(void)
 {
 }
 
-/* 启动发送: 只在发送寄存器空(TXE=1)时才写首字节, 其余交给 TXE 中断逐个推进。
- * 发送器忙时硬写 TDR 会把该字节吃掉, 整条命令变残帧被驱动丢弃,
- * 表现就是"偶尔一条运动指令不执行, 电机不动"(舵机那边同样的 bug 已修)。
- */
+/* 包括首字节在内的所有出队操作均由 TXE 中断完成。 */
 static void start_tx(void)
 {
-    uint32_t head;
-
-    if (g_uart0.t_buf->head == g_uart0.t_buf->tail) {
-        return;
-    }
-    if (USART_GetStatus(CM_USART1, USART_FLAG_TX_EMPTY) == RESET) {
-        USART_FuncCmd(CM_USART1, USART_INT_TX_EMPTY, ENABLE);   /* 忙: 等中断来取 */
-        return;
-    }
-    head = g_uart0.t_buf->head;
-    USART_WriteData(CM_USART1, (uint8_t)g_uart0.t_buf->dat[head]);
-    g_uart0.t_buf->head = BUF_NEXT(head, g_uart0.t_buf->dat);
     USART_FuncCmd(CM_USART1, USART_INT_TX_EMPTY, ENABLE);
+    if (USART_GetStatus(CM_USART1, USART_FLAG_TX_EMPTY) == SET) {
+        /* TXE 在使能前已经置位时也能起发。共享 IRQ 会复查 TXE 和 TXEIE。 */
+        NVIC_SetPendingIRQ(INT136_IRQn);
+    }
 }
 
 /* 硬件初始化 */
-static void hw_init(void)
+static bool hw_init(void)
 {
     stc_usart_uart_init_t stcUartInit;
     float32_t f32Err;
@@ -177,20 +188,25 @@ static void hw_init(void)
     USART_DeInit(CM_USART1);
     (void)USART_UART_StructInit(&stcUartInit);
     stcUartInit.u32Baudrate = g_uart0.baud;
-    (void)USART_UART_Init(CM_USART1, &stcUartInit, &f32Err);
+    if (USART_UART_Init(CM_USART1, &stcUartInit, &f32Err) != LL_OK) {
+        return false;
+    }
 
     /* 4. 使能 TX / RX 功能 */
+    (void)USART_ReadData(CM_USART1);
+    USART_ClearStatus(CM_USART1, UART_RX_ERRORS);
     USART_FuncCmd(CM_USART1, USART_TX | USART_RX, ENABLE);
 
     /* 5. 配置共享中断(USART1 接收/发送 -> INT136)并启用 NVIC */
     (void)INTC_ShareIrqCmd(INT_SRC_USART1_RI, ENABLE);
     (void)INTC_ShareIrqCmd(INT_SRC_USART1_TI, ENABLE);
-    NVIC_ClearPendingIRQ(INT136_IRQn);
+    (void)INTC_ShareIrqCmd(INT_SRC_USART1_EI, ENABLE);
     NVIC_SetPriority(INT136_IRQn, DDL_IRQ_PRIO_01);
     NVIC_EnableIRQ(INT136_IRQn);
 
     /* 6. 使能接收中断(RIE 同时覆盖接收完成与接收错误) */
     USART_FuncCmd(CM_USART1, USART_INT_RX, ENABLE);
+    return true;
 }
 
 /* ==================== 初始化接口 ==================== */
@@ -209,21 +225,53 @@ void uart_init(uart_t *u)
 void uart_send_str(uart_idx_t idx, const char *str)
 {
     if (idx == UART_IDX_0) {
-        g_uart0.buf_write_s(&g_uart0, str);
+        buf_write_s(&g_uart0, str);
     }
 }
 
 void uart_send_data(uart_idx_t idx, const uint8_t *data, uint16_t len)
 {
-    if (idx == UART_IDX_0) {
-        g_uart0.buf_write_n(&g_uart0, data, len);
+    (void)uart_try_send_data(idx, data, len);
+}
+
+uint8_t uart_try_send_data(uart_idx_t idx, const uint8_t *data, uint16_t len)
+{
+    if (idx != UART_IDX_0) {
+        return 0U;
     }
+    return tx_enqueue(&g_uart0, data, len, true) ? 1U : 0U;
+}
+
+uint8_t uart_tx_empty(uart_idx_t idx)
+{
+    if ((idx != UART_IDX_0) || !s_uart0_ready ||
+        (g_uart0_tx_buf.head != g_uart0_tx_buf.tail)) {
+        return 0U;
+    }
+    return (USART_GetStatus(CM_USART1, USART_FLAG_TX_CPLT) == SET) ? 1U : 0U;
+}
+
+void uart_get_stats(uart_idx_t idx, uart_stats_t *out)
+{
+    uint32_t primask;
+
+    if (out == NULL) {
+        return;
+    }
+    if (idx != UART_IDX_0) {
+        *out = (uart_stats_t){0};
+        return;
+    }
+    primask = __get_PRIMASK();
+    __disable_irq();
+    *out = s_uart0_stats;
+    __set_PRIMASK(primask);
 }
 
 int16_t uart_recv_byte(uart_idx_t idx)
 {
     uint16_t c;
-    if (idx == UART_IDX_0) {
+    if ((idx == UART_IDX_0) && s_uart0_ready) {
         c = g_uart0.buf_read_c(&g_uart0);
         return (c == (uint16_t)-1) ? -1 : (int16_t)c;
     }
@@ -231,7 +279,7 @@ int16_t uart_recv_byte(uart_idx_t idx)
 }
 uint16_t uart_rx_count(uart_idx_t idx)
 {
-    if (idx == UART_IDX_0) {
+    if ((idx == UART_IDX_0) && s_uart0_ready) {
         return (uint16_t)((g_uart0.r_buf->tail - g_uart0.r_buf->head) &
                           (UART_BUF_RX_MAX - 1U));
     }
@@ -255,8 +303,20 @@ uint16_t uart_recv(uart_idx_t idx, uint8_t *dst, uint16_t len)
 
 void uart_driver_init(void)
 {
-    USART_FuncCmd(CM_USART1, USART_INT_TX_EMPTY, DISABLE);
-    USART_FuncCmd(CM_USART1, USART_INT_RX, DISABLE);
+    uint32_t primask = __get_PRIMASK();
+
+    /* 防止查询超时触发的串口重置截断正在发送的停车指令。 */
+    __disable_irq();
+    if (s_uart0_ready) {
+        if (uart_tx_empty(UART_IDX_0) == 0U) {
+            s_uart0_stats.tx_reset_busy++;
+            __set_PRIMASK(primask);
+            return;
+        }
+        s_uart0_ready = false;
+        USART_FuncCmd(CM_USART1, USART_INT_TX_EMPTY | USART_INT_RX, DISABLE);
+    }
+    __set_PRIMASK(primask);
 
     g_uart0_tx_buf.head = 0U;
     g_uart0_tx_buf.tail = 0U;
@@ -273,5 +333,5 @@ void uart_driver_init(void)
     g_uart0.uart_suspend_handle = uart_suspend_handle;
 
     uart_init(&g_uart0);
-    hw_init();
+    s_uart0_ready = hw_init();
 }

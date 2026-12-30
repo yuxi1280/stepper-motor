@@ -69,6 +69,8 @@ uint8_t servo_wait_reply(uint8_t reply, uint32_t timeout_ms);/* 等某类应答,
 /* ---------------- 回读状态 ---------------- */
 extern volatile servo_status_t g_servo_st;      /* 最近一次解析结果 */
 extern volatile uint32_t       g_servo_ok_cnt;  /* 收到 #OK! 次数 */
+extern volatile uint32_t       g_servo_tx_err;  /* 整帧入队失败的次数 */
+uint32_t servo_tx_error_take(void);             /* 取出并清零发送错误计数 */
 
 /* ---------------- 回中(过流保护用) ---------------- */
 #define SERVO_CENTER_TIME_MS    (200U)   /* 回中运动时间 ms */

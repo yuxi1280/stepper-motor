@@ -60,9 +60,13 @@ static void can_tx_kick(void)
 
 void can_link_tx_frame(uint32_t u32Id, const uint8_t *data, uint8_t dlc)
 {
-    uint16_t next = (uint16_t)((s_txTail + 1U) % CAN_TX_RING_SIZE);
+    uint32_t primask = __get_PRIMASK();
+    uint16_t next;
 
+    __disable_irq();                       /* 与 TX 完成中断互斥访问 TX 环/PTB */
+    next = (uint16_t)((s_txTail + 1U) % CAN_TX_RING_SIZE);
     if (next == s_txHead) {
+        __set_PRIMASK(primask);
         return;                            /* 缓冲满, 丢弃 */
     }
     s_txRing[s_txTail].u32Id = u32Id;
@@ -71,18 +75,27 @@ void can_link_tx_frame(uint32_t u32Id, const uint8_t *data, uint8_t dlc)
     memcpy(s_txRing[s_txTail].au8Data, data, s_txRing[s_txTail].u8Dlc);
     s_txTail = next;
     can_tx_kick();
+    __set_PRIMASK(primask);
 }
 
 void can_link_task(void)
 {
+    uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
     can_tx_kick();
+    __set_PRIMASK(primask);
 }
 
 void can_link_clear_tx(void)
 {
+    uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
     s_txHead = 0U;
     s_txTail = 0U;
     s_txBusy = 0U;
+    __set_PRIMASK(primask);
 }
 
 /* ================= 接收 ================= */
@@ -98,7 +111,11 @@ uint8_t can_link_rx_pop(can_frame_t *f)
 
 void can_link_flush_rx(void)
 {
+    uint32_t primask = __get_PRIMASK();
+
+    __disable_irq();
     s_rxTail = s_rxHead;
+    __set_PRIMASK(primask);
 }
 
 void can_link_set_accept(can_link_accept_fn_t fn)
@@ -123,26 +140,30 @@ static void can_irq_handler(void)
 
     if (CAN_GetStatus(CM_CAN, CAN_FLAG_RX) == SET) {
         stc_can_rx_frame_t rx;
+
+        /* 先清挂起标志再取帧: 若取完最后帧后又有新帧到达, 它的 RX 标志不会
+         * 被我们这次清理误清掉, 下一次中断能正常处理。 */
+        CAN_ClearStatus(CM_CAN, CAN_FLAG_RX);
         while (CAN_GetRxFrame(CM_CAN, &rx) == LL_OK) {
             uint32_t id = rx.u32ID | ((rx.IDE != 0U) ? (1UL << 31U) : 0UL);
-            uint16_t next = (uint16_t)((s_rxHead + 1U) % CAN_RX_QUEUE_SIZE);
 
             s_dbgRx++;
             s_dbgLastId = rx.u32ID;
             s_dbgDlc    = rx.DLC;
 
-            /* 心跳计时放在中断里, 且不受队列满影响: 标定/长动作阻塞时也准 */
+            /* 心跳计时与入队都只针对本机节点/广播; 其他节点报文不占本机队列,
+             * 避免队列被无关帧灌满后把 0x04 停止帧丢掉。 */
             if ((s_accept == 0) || (s_accept(id) != 0U)) {
+                uint16_t next = (uint16_t)((s_rxHead + 1U) % CAN_RX_QUEUE_SIZE);
                 s_lastRxMs = SysTick_GetTick();
-            }
-            if (next != s_rxTail) {
-                s_rxQueue[s_rxHead].u32Id = id;
-                s_rxQueue[s_rxHead].u8Dlc = (rx.DLC > 8U) ? 8U : rx.DLC;
-                memcpy(s_rxQueue[s_rxHead].au8Data, rx.au8Data, s_rxQueue[s_rxHead].u8Dlc);
-                s_rxHead = next;
+                if (next != s_rxTail) {
+                    s_rxQueue[s_rxHead].u32Id = id;
+                    s_rxQueue[s_rxHead].u8Dlc = (rx.DLC > 8U) ? 8U : rx.DLC;
+                    memcpy(s_rxQueue[s_rxHead].au8Data, rx.au8Data, s_rxQueue[s_rxHead].u8Dlc);
+                    s_rxHead = next;
+                }
             }
         }
-        CAN_ClearStatus(CM_CAN, CAN_FLAG_RX);
     }
 
     if (CAN_GetStatus(CM_CAN, CAN_FLAG_PTB_TX) == SET) {
@@ -151,10 +172,8 @@ static void can_irq_handler(void)
         can_tx_kick();
     }
 
-    if (CAN_GetStatus(CM_CAN, CAN_FLAG_BUS_ERR) == SET) {
-        s_busOff = 1U;
-    }
-
+    /* CAN_FLAG_BUS_ERR 只是普通总线错误(BEIF), 不能当 Bus-Off 处理;
+     * 真正的 Bus-Off 用 CFG_STAT.BUSOFF(CAN_FLAG_BUS_OFF), 由 can_link_busoff_take 检测。 */
     CAN_ClearStatus(CM_CAN, CAN_FLAG_RX_BUF_OVF | CAN_FLAG_BUS_ERR |
                             CAN_FLAG_ARBITR_LOST | CAN_FLAG_ERR_INT |
                             CAN_FLAG_RX_BUF_FULL | CAN_FLAG_RX_BUF_WARN);
@@ -162,6 +181,10 @@ static void can_irq_handler(void)
 
 uint8_t can_link_busoff_take(void)
 {
+    if ((s_busOff == 0U) &&
+        (CAN_GetStatus(CM_CAN, CAN_FLAG_BUS_OFF) == SET)) {
+        s_busOff = 1U;
+    }
     if (s_busOff == 0U) {
         return 0U;
     }
@@ -230,7 +253,6 @@ void can_link_recover(void)
 {
     can_hw_config();
     s_busOff = 0U;
-    s_lastRxMs = SysTick_GetTick();
 }
 
 void can_link_init(void)

@@ -27,6 +27,7 @@
 
 #define LC_TARGET_PULSE         ((int32_t)(((uint32_t)LC_TARGET_MM * MOTOR_PULSES_PER_REV) / LC_MM_PER_REV))
 #define LC_ARRIVE_TOL_PULSE     ((int32_t)((2U * MOTOR_PULSES_PER_REV) / LC_MM_PER_REV))
+#define LC_SCAN_MAX_PULSE       (LC_TARGET_PULSE + 10 * LC_ARRIVE_TOL_PULSE) /* 超程约 20mm */
 
 /* ---- 多轮确认 ---- */
 #define LC_PASS_MAX             (5U)      /* 最多 5 轮, 漏检多时多给一轮 */
@@ -35,7 +36,7 @@
 #define LC_AGREE_TOL_PULSE      (100)     /* 1.5mm: 两次误差在内才算一致(原 0.5mm 过严, 10 个点只能确认 7 个) */
 #define LC_MATCH_TOL_PULSE      (1000)    /* 15mm: 同一轮内归到同一凸点 */
 #define LC_ZERO_TOL_PULSE       (133)     /* 2mm: 回到 0 点判定 */
-#define LC_SCAN_START_TOL_PULSE (6667)    /* 100mm: 起点偏离回零位超过这个值就不许扫描 */
+#define LC_SCAN_START_TOL_PULSE (LC_ZERO_TOL_PULSE) /* 仅允许从原点窗口内起步 */
 #define LC_RETURN_RPM           (300U)
 #define LC_RETURN_TIMEOUT_MS    (30000U)
 #define LC_PASS_TIMEOUT_MS      (60000U)
@@ -48,25 +49,21 @@
 #define LC_POS_TIMEOUT_FAST_MS  (20U)     
 #define LC_READ_RETRY           (3U)
 
-/* 回 0 时连续读不到位置这么多次(约 0.7s)就提前放弃,
- * 交给上层 fallback 到撞限位回零, 避免每轮 50ms 超时把 30s 拖成 150s 卡死。 */
-#define LC_RETURN_READ_FAIL_MAX (10U)
-
-/* 回 0 时电机"没走"检测: 回 0 指令发出后, 连续这么久位置都没离开出发位置
- * (容差内), 说明电机堵转没动, 提前放弃交给撞限位回零, 别死等 30s 被拖慢。 */
+/* 轮间回程始终轮询 PB4，仅串口位置查询降频。失败停车，不重新发起运动。 */
+#define LC_RETURN_POS_MS        (50U)
+#define LC_RETURN_SETTLE_MS     (150U)
+/* 轮间回程事件 0x88，EVENT=08、RESULT=03 时的 DETAIL。 */
+#define LC_RETURN_POS_DRIFT     (1U)     /* 停车复查时坐标退回窗口外 */
+#define LC_RETURN_SPEED_INVALID (2U)     /* 35 超时或应答无效 */
+#define LC_RETURN_SPEED_NONZERO (3U)     /* 35 有效且转速非零 */
+#define LC_RETURN_LIMIT_FAIL    (4U)     /* 已触限，收尾失败，首因见 89 */
+#define LC_RETURN_FEEDBACK_INVALID (5U)  /* 32/36 无效或位置反馈未稳定 */
 #define LC_NO_MOVE_TOL_PULSE    (100)       /* 1.5mm: 判定"没走"的位置容差 */
 #define LC_RETURN_NO_MOVE_MS    (2000U)     /* 2 秒位置不动就放弃 */
 
 /* 扫描时电机"没走"检测: FD 发出后, 位置连续这么久没离开出发位置(容差内),
  * 说明电机堵转没动, 提前结束本轮(避免死等 60s 超时被读位置失败拖慢)。 */
 #define LC_SCAN_NO_MOVE_MS      (2000U)     /* 2 秒没走就提前结束本轮 */
-
-/* 理论到位时间: LC_TARGET_MM @ LC_SCAN_RPM 的最短时间 + 8s 加速余量。
- * 检测到凸点(电机确实在走)且到点后, 即使读位置失败也按"已到位"收尾,
- * 避免读位置偶发失败时整轮干等超时、校准失败。
- */
-#define LC_SCAN_ARRIVE_MS       ((uint32_t)((((uint32_t)LC_TARGET_MM * 60000UL) / \
-                                ((uint32_t)LC_SCAN_RPM * (uint32_t)LC_MM_PER_REV)) + 8000UL))
 
 /* ---- 参考位 / 三层判断 ---- */
 #define LC_REF_ADDR             (0x0007E000UL)   /* 最后一个 8KB 扇区, 确认程序 < 0x7E000 */

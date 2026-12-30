@@ -33,7 +33,8 @@ __OTP_LOCK_B1_OFFSET = __OTP_LOCK_B1_START - __OTP_LOCK_BASE;
 /* Use contiguous memory regions for simple. */
 MEMORY
 {
-    FLASH       (rx): ORIGIN = 0x00000000, LENGTH = 512K
+    /* 最后 8KB (0x7E000~0x7FFFF) 保留给凸点参考位/补偿数据, 程序不得覆盖 */
+    FLASH       (rx): ORIGIN = 0x00000000, LENGTH = 0x7E000
     OTP_DATA    (rx): ORIGIN = 0x03000C00, LENGTH = 960
     OTP_LOCK    (rx): ORIGIN = 0x03000FC0, LENGTH = 60
     RAM        (rwx): ORIGIN = 0x1FFF8000, LENGTH = 188K
